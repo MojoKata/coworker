@@ -475,6 +475,16 @@ again, restarting the guest for what Windows reads only as it starts.
   zone unless told it's UTC. The guest's zone is Pacific time (the answer file names none), so it
   started 8 hours fast (7 in summer) and its time service put it right in the middle of a run. The
   zone itself is left as it is.
+- **sshd keeps no penalty against the host** (`PerSourcePenaltyExemptList` in the guest's
+  `sshd_config`, before its first `Match` block). The host's connections all reach the guest from
+  one address, the container's gateway on docker's network (docker forwards the port from there,
+  and `dockurr/windows` passes it on to the guest unchanged); `create` and `update` ask an SSH
+  session which address that is (`SSH_CONNECTION`) and hand it to `settings.ps1`, which checks the
+  file with `sshd -t` before restarting sshd, and puts the old one back if sshd refuses it. Without
+  it, sshd's penalty against an address whose connections close without signing in (OpenSSH 9.8 and
+  later) counted anything on the host that only connects to the port against every project's real
+  connections, and refused them. Coworker's own probes of the port (`vms run`'s wait for SSH,
+  `create`'s and `update`'s) sign in with the VM's key, so they earn none.
 
 ## Container images
 

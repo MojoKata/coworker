@@ -41,6 +41,7 @@ case $last in
     if [ -s "$FAKE_BUILDS" ]; then printf '%s\\r\\n' "$(head -1 "$FAKE_BUILDS")"; [ "$(wc -l < "$FAKE_BUILDS")" -gt 1 ] && sed -i 1d "$FAKE_BUILDS"
     else printf '10.0.19045.6456\\r\\n'; fi ;;
   *Get-Content*msu.result*) echo "$FAKE_MSU" ;;
+  *SSH_CONNECTION*) printf '%s\\r\\n' "${FAKE_FROM-172.17.0.1 51234 172.30.0.2 22}" | cut -d' ' -f1 ;;
   *Get-Content*settings.result*) echo "${FAKE_SETTINGS:-DONE reboot=0 changed=none}" ;;
   *-Command\ -) cat > /dev/null; printf '%s\\r\\n' "$FAKE_GUEST" ;;
   *) ;;
@@ -171,7 +172,7 @@ class Recipes(Case):
         self.assertIn("restarting, as its settings ask", out)
         log = self.log()
         self.assertIn("C:/coworker/settings.ps1", log)                     # copied to the guest
-        self.assertIn("/tn coworker-settings /tr 'powershell -NoProfile -ExecutionPolicy Bypass -File C:\\coworker\\settings.ps1", log)
+        self.assertIn("/tn coworker-settings /tr 'powershell -NoProfile -ExecutionPolicy Bypass -File C:\\coworker\\settings.ps1 172.17.0.1'", log)   # the address its SSH session came from
         self.assertIn("/ru SYSTEM", log)
         self.assertLess(log.index("schtasks /run /tn coworker-settings"), log.index("shutdown /r"))
         self.assertLess(log.index("shutdown /r"), log.index("schtasks /run /tn coworker-update"))
@@ -211,6 +212,19 @@ class Recipes(Case):
 
     def test_settings_tell_windows_its_hardware_clock_is_utc(self):
         self.assertIn("Set-Dword $tz 'RealTimeIsUniversal' 1) { $changed += 'RealTimeIsUniversal'; Set-RestartNeeded }", self.settings())
+
+    def test_settings_exempt_the_host_from_sshds_penalties_before_any_match_block(self):
+        text = self.settings()
+        self.assertIn('$line = "PerSourcePenaltyExemptList $HostAddress"', text)
+        self.assertIn("if (-not $placed -and $l -match '^\\s*Match\\s') { $new += $line; $placed = $true }", text)
+        self.assertIn("'-t', '-f'", text)                                  # sshd checks the file before it's restarted
+
+    def test_update_stops_when_an_ssh_session_doesnt_say_where_it_comes_from(self):
+        self.built()
+        for said in ("", "not an address; rm -rf"):
+            res = self.vms("update", "win10", rc=1, FAKE_FROM=said)
+            self.assertIn("doesn't say the address it comes from", res.stderr)
+        self.assertNotIn("schtasks", self.log())
 
     def test_update_fails_on_updates_that_keep_failing(self):
         self.built()

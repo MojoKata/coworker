@@ -333,11 +333,17 @@ lcu() {         # the recipe's last cumulative update (LCU_*), when the guest's 
     vssh yes 'Remove-Item C:\coworker\*.msu -ErrorAction SilentlyContinue' >/dev/null || true
 }
 
-settings() {    # the recipe's settings for the guest (settings.ps1: UAC, the clock), as SYSTEM, and the restart
-                # the ones Windows reads only as it starts take
+settings() {    # the recipe's settings for the guest (settings.ps1: UAC, the clock, sshd), as SYSTEM, and
+                # the restart the ones Windows reads only as it starts take. sshd is told to keep no
+                # penalty against the address the host's connections come from, as the guest sees it
+                # (through docker's port forwarding, the container's gateway): an SSH session says.
     [ -f "$VM_HOME/settings.ps1" ] || return 0
+    from=$(vssh yes '($env:SSH_CONNECTION -split " ")[0]' | tr -d '\r' | tail -1)
+    case $from in
+        ''|*[!0-9A-Fa-f.:]*) echo "vms: $VM: an SSH session doesn't say the address it comes from (SSH_CONNECTION: '$from')" >&2; return 1 ;;
+    esac
     to_guest "$VM_HOME/settings.ps1" || return 69
-    guest_task coworker-settings settings.result 'powershell -NoProfile -ExecutionPolicy Bypass -File C:\coworker\settings.ps1' || return $?
+    guest_task coworker-settings settings.result "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\coworker\\settings.ps1 $from" || return $?
     printf '%s\n' "$VM: settings: $res"
     case $res in
         "DONE reboot=1 "*) restart_guest "its settings ask" || return $? ;;
