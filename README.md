@@ -469,6 +469,12 @@ again, restarting the guest for what Windows reads only as it starts.
   anything started from its desktop) gets the token a user has: Administrators as a deny-only
   group, Medium integrity level. A project that needs a process elevated in the desktop session
   asks for it (`/rl HIGHEST`, or `Start-Process -Verb RunAs`, which doesn't prompt).
+- **The clock is right from the boot** (`RealTimeIsUniversal` 1). QEMU gives the guest a hardware
+  clock in the container's time, UTC (`dockurr/windows` runs it with `-rtc base=localtime`, and
+  `create` gives the container `TZ=UTC`), and Windows reads a hardware clock as local time in its own
+  zone unless told it's UTC. The guest's zone is Pacific time (the answer file names none), so it
+  started 8 hours fast (7 in summer) and its time service put it right in the middle of a run. The
+  zone itself is left as it is.
 
 ## Container images
 

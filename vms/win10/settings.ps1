@@ -1,4 +1,4 @@
-# settings.ps1: the Windows settings this VM is to have (recipe.env, "What the guest is set to"),
+# settings.ps1: the Windows settings this VM is to have (recipe.env, "What the guest is set to": UAC, the clock),
 # each set only when it differs. Run twice over: by oem/install.bat at the end of Windows setup, as
 # C:\OEM\settings.ps1 (a new VM), and by `vms create` and `vms update` as SYSTEM through a scheduled
 # task, as C:\coworker\settings.ps1 (so an existing VM gets what a new one has). It writes one line
@@ -36,6 +36,14 @@ try {
     $uac = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
     if (Set-Dword $uac 'EnableLUA' 1) { $changed += 'EnableLUA'; Set-RestartNeeded }
     if (Set-Dword $uac 'ConsentPromptBehaviorAdmin' 0) { $changed += 'ConsentPromptBehaviorAdmin' }
+
+    # The clock: QEMU gives the guest a hardware clock in the container's time, UTC (dockurr:
+    # -rtc base=localtime, in a container with no time zone), and Windows reads a hardware clock as
+    # local time in its own zone, Pacific time here (the answer file names none): 8 hours fast from
+    # the boot (7 in summer) until its time service sets it right, mid-run. Told the hardware clock
+    # is UTC, Windows is right from the boot, whatever its zone. Read as Windows starts.
+    $tz = 'HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation'
+    if (Set-Dword $tz 'RealTimeIsUniversal' 1) { $changed += 'RealTimeIsUniversal'; Set-RestartNeeded }
 
     $what = if ($changed.Count) { $changed -join ',' } else { 'none' }
     Set-Content $result ("DONE reboot={0} changed={1}" -f [int](Test-Path "HKLM:\$pending"), $what)

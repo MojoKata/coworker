@@ -127,6 +127,7 @@ class Recipes(Case):
         self.assertIn("docker run -d --name coworker-win10", log)
         self.assertIn("dockurr/windows@sha256:", log)
         self.assertIn("-e USERNAME=tester", log)
+        self.assertIn("-e TZ=UTC", log)                                    # the hardware clock settings.ps1 calls UTC
         self.assertIn("docker stop -t 120 coworker-win10", log)
         self.assertFalse(Path(self.env["FAKE_UP"]).exists())              # left stopped
         self.assertEqual((self.home / "vms" / "win10.lock").read_text(), "")    # the lock is let go
@@ -207,6 +208,9 @@ class Recipes(Case):
         self.assertIn("Set-Dword $uac 'EnableLUA' 1", text)
         self.assertIn("Set-Dword $uac 'ConsentPromptBehaviorAdmin' 0", text)
         self.assertNotIn("EnableLUA", (ROOT / "vms" / "win10" / "oem" / "install.bat").read_text())   # one place sets it
+
+    def test_settings_tell_windows_its_hardware_clock_is_utc(self):
+        self.assertIn("Set-Dword $tz 'RealTimeIsUniversal' 1) { $changed += 'RealTimeIsUniversal'; Set-RestartNeeded }", self.settings())
 
     def test_update_fails_on_updates_that_keep_failing(self):
         self.built()

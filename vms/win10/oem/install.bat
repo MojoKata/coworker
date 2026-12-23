@@ -14,6 +14,6 @@ rem Hold the VM on Windows 10 22H2: Windows Update never offers a feature update
 reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate" /v TargetReleaseVersion /t REG_DWORD /d 1 /f
 reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate" /v ProductVersion /t REG_SZ /d "Windows 10" /f
 reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate" /v TargetReleaseVersionInfo /t REG_SZ /d 22H2 /f
-rem The settings the VM is to have (settings.ps1: UAC on, which dockurr's answer file turns off). vms create
+rem The settings the VM is to have (settings.ps1: UAC on, which dockurr's answer file turns off, and the clock). vms create
 rem runs it again once SSH answers, and restarts Windows for the ones it reads only as it starts.
 powershell -NoProfile -ExecutionPolicy Bypass -File C:\OEM\settings.ps1
