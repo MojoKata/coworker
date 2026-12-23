@@ -422,7 +422,8 @@ the build, one `pin`, the smallest `updated_within_days`; the host needs as at t
 A shared VM that coworker can build has a **recipe** in this repository, `vms/<vm>/`, installed as
 `$COWORKER_HOME/recipes/<vm>/` (protocol 4.1). A recipe is everything the VM is made from, pinned:
 `recipe.env` (the image by its digest, the Windows version, size, account and ports, and the
-OpenSSH zip by its SHA-256), `oem/` (what runs at the end of setup), `update.ps1`, and the helpers
+OpenSSH zip by its SHA-256), `oem/` (what runs at the end of setup), `settings.ps1` (the Windows
+settings the guest is to have, below), `update.ps1`, and the helpers
 copied into the VM's folder (`ssh.sh`, `scp.sh`, `shot.sh`, `keys.sh`). A change to a recipe is a
 change to every project's test machine: the machine's owner's call, through a PR here.
 
@@ -438,7 +439,9 @@ change to every project's test machine: the machine's owner's call, through a PR
   it has, as they answer on the port, runs `update`, notes the build in `history`, and stops the VM.
   The VM's own files that aren't in the recipe (a project's helper scripts, its `README.md`) stay.
 - **`update`** brings the guest up to date, under the VM's lock: it starts the VM if it's down (and
-  stops it after). When the recipe pins a last cumulative update (`LCU_URL`, `LCU_SHA256`,
+  stops it after). It first makes the recipe's settings (`settings.ps1`, as SYSTEM through a
+  scheduled task; [below](#what-win10-is-set-to)) and restarts the guest when one of them is read
+  only as Windows starts, so an existing VM is brought to what a new one has. When the recipe pins a last cumulative update (`LCU_URL`, `LCU_SHA256`,
   `LCU_BUILD`) and the guest is older, it fetches it (kept in `<vm>/updates/`), installs it with
   `wusa` as SYSTEM and restarts: Windows 10 is past its end of support, and Windows Update offers its
   cumulative updates only to machines with Extended Security Updates. Then it runs `update.ps1` as SYSTEM through a scheduled
@@ -451,6 +454,21 @@ change to every project's test machine: the machine's owner's call, through a PR
 
 Both reach Microsoft (`deps hosts` lists the hosts): `create` for the ISO, unless
 `downloads/<ISO>` holds it, and `update` for Windows Update.
+
+### What `win10` is set to
+
+`settings.ps1` sets each of these only when it differs, and says which it changed
+(`C:\coworker\settings.result`). Setup runs it (`oem/install.bat`), and `create` and `update` run it
+again, restarting the guest for what Windows reads only as it starts.
+
+- **UAC is on**, as Windows ships (`EnableLUA` 1; the `dockurr/windows` answer file turns it off),
+  and an administrator is elevated without a prompt (`ConsentPromptBehaviorAdmin` 0), so nothing
+  unattended waits on one. The VM's account is an administrator. Its SSH sessions are elevated
+  (OpenSSH for Windows gives an administrator its full token: High integrity level, Administrators
+  enabled). A process started for it with a limited token (`schtasks ... /it /rl LIMITED`, or
+  anything started from its desktop) gets the token a user has: Administrators as a deny-only
+  group, Medium integrity level. A project that needs a process elevated in the desktop session
+  asks for it (`/rl HIGHEST`, or `Start-Process -Verb RunAs`, which doesn't prompt).
 
 ## Container images
 
