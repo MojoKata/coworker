@@ -41,6 +41,8 @@ case $last in
     if [ -s "$FAKE_BUILDS" ]; then printf '%s\\r\\n' "$(head -1 "$FAKE_BUILDS")"; [ "$(wc -l < "$FAKE_BUILDS")" -gt 1 ] && sed -i 1d "$FAKE_BUILDS"
     else printf '10.0.19045.6456\\r\\n'; fi ;;
   *Get-Content*msu.result*) echo "$FAKE_MSU" ;;
+  *SSH_CONNECTION*) printf '%s\\r\\n' "${FAKE_FROM-172.17.0.1 51234 172.30.0.2 22}" | cut -d' ' -f1 ;;
+  *Get-Content*settings.result*) echo "${FAKE_SETTINGS:-DONE reboot=0 changed=none}" ;;
   *-Command\ -) cat > /dev/null; printf '%s\\r\\n' "$FAKE_GUEST" ;;
   *) ;;
 esac
@@ -126,6 +128,7 @@ class Recipes(Case):
         self.assertIn("docker run -d --name coworker-win10", log)
         self.assertIn("dockurr/windows@sha256:", log)
         self.assertIn("-e USERNAME=tester", log)
+        self.assertIn("-e TZ=UTC", log)                                    # the hardware clock settings.ps1 calls UTC
         self.assertIn("docker stop -t 120 coworker-win10", log)
         self.assertFalse(Path(self.env["FAKE_UP"]).exists())              # left stopped
         self.assertEqual((self.home / "vms" / "win10.lock").read_text(), "")    # the lock is let go
@@ -159,6 +162,69 @@ class Recipes(Case):
         self.assertIn("shutdown /r", log)
         self.assertIn("docker stop", log)                                   # it started it, so it stops it
         self.assertEqual((self.vm / "updated").read_text().split(), [str(datetime.date.today()), "10.0.19045.6456"])
+
+    def test_update_makes_the_recipes_settings_first_and_restarts_for_them(self):
+        self.built()
+        (self.vm / "settings.ps1").unlink()                                # a VM from before the recipe had it
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        out = self.vms("update", "win10", rc=0, FAKE_SETTINGS="DONE reboot=1 changed=EnableLUA").stdout
+        self.assertIn("win10: settings: DONE reboot=1 changed=EnableLUA", out)
+        self.assertIn("restarting, as its settings ask", out)
+        log = self.log()
+        self.assertIn("C:/coworker/settings.ps1", log)                     # copied to the guest
+        self.assertIn("/tn coworker-settings /tr 'powershell -NoProfile -ExecutionPolicy Bypass -File C:\\coworker\\settings.ps1 172.17.0.1'", log)   # the address its SSH session came from
+        self.assertIn("/ru SYSTEM", log)
+        self.assertLess(log.index("schtasks /run /tn coworker-settings"), log.index("shutdown /r"))
+        self.assertLess(log.index("shutdown /r"), log.index("schtasks /run /tn coworker-update"))
+
+    def test_update_restarts_for_no_setting_that_is_already_made(self):
+        self.built()
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        out = self.vms("update", "win10", rc=0).stdout
+        self.assertIn("win10: settings: DONE reboot=0 changed=none", out)
+        self.assertNotIn("shutdown /r", self.log())
+
+    def test_update_stops_when_the_settings_cant_be_made(self):
+        self.built()
+        res = self.vms("update", "win10", rc=1, FAKE_SETTINGS="FAILED Access is denied")
+        self.assertIn("its settings couldn't be made (FAILED Access is denied)", res.stderr)
+        self.assertNotIn("coworker-update", self.log())
+        self.assertFalse((self.vm / "updated").exists())
+
+    # -- the recipe's settings (settings.ps1), as far as they can be read without a Windows ---------
+
+    def settings(self):
+        return (ROOT / "vms" / "win10" / "settings.ps1").read_text()
+
+    def test_setup_runs_the_settings_the_update_does(self):
+        self.assertIn("-File C:\\OEM\\settings.ps1", (ROOT / "vms" / "win10" / "oem" / "install.bat").read_text())
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        self.vms("create", "win10", "--yes", rc=0)
+        self.assertEqual((self.vm / "oem" / "settings.ps1").read_text(), self.settings())   # C:\OEM's
+        self.assertEqual((self.vm / "settings.ps1").read_text(), self.settings())
+        self.assertIn("schtasks /run /tn coworker-settings", self.log())
+
+    def test_settings_turn_uac_on_with_no_prompt_for_an_administrator(self):
+        text = self.settings()
+        self.assertIn("Set-Dword $uac 'EnableLUA' 1", text)
+        self.assertIn("Set-Dword $uac 'ConsentPromptBehaviorAdmin' 0", text)
+        self.assertNotIn("EnableLUA", (ROOT / "vms" / "win10" / "oem" / "install.bat").read_text())   # one place sets it
+
+    def test_settings_tell_windows_its_hardware_clock_is_utc(self):
+        self.assertIn("Set-Dword $tz 'RealTimeIsUniversal' 1) { $changed += 'RealTimeIsUniversal'; Set-RestartNeeded }", self.settings())
+
+    def test_settings_exempt_the_host_from_sshds_penalties_before_any_match_block(self):
+        text = self.settings()
+        self.assertIn('$line = "PerSourcePenaltyExemptList $HostAddress"', text)
+        self.assertIn("if (-not $placed -and $l -match '^\\s*Match\\s') { $new += $line; $placed = $true }", text)
+        self.assertIn("'-t', '-f'", text)                                  # sshd checks the file before it's restarted
+
+    def test_update_stops_when_an_ssh_session_doesnt_say_where_it_comes_from(self):
+        self.built()
+        for said in ("", "not an address; rm -rf"):
+            res = self.vms("update", "win10", rc=1, FAKE_FROM=said)
+            self.assertIn("doesn't say the address it comes from", res.stderr)
+        self.assertNotIn("schtasks", self.log())
 
     def test_update_fails_on_updates_that_keep_failing(self):
         self.built()

@@ -14,7 +14,8 @@
 #   vms list                                              every VM, its claims, and who holds it
 #   vms create  VM [--yes]                                build VM from its recipe ($COWORKER_HOME/recipes/VM),
 #                                                         replacing the one there (a human's call: --yes)
-#   vms update  VM                                        Windows Update until nothing is left, under the lock
+#   vms update  VM                                        the recipe's settings, then Windows Update until
+#                                                         nothing is left, under the lock
 #
 # Beside each VM's folder (its README.md and vm.env): an empty VM.<project> per project that claims
 # it, and VM.lock, which names the holder while a run holds it.
@@ -219,9 +220,9 @@ create_locked() {
     . "$R/recipe.env"
     cd "$H" || return 1
     for f in ssh.sh scp.sh shot.sh keys.sh; do install -m 755 "$R/$f" "$f"; done
-    install -m 644 "$R/update.ps1" "$R/install-msu.ps1" .
+    install -m 644 "$R/update.ps1" "$R/install-msu.ps1" "$R/settings.ps1" .
     mkdir -p oem
-    install -m 644 "$R/oem/install.bat" "$R/oem/vmctl.py" oem/
+    install -m 644 "$R/oem/install.bat" "$R/oem/vmctl.py" "$R/settings.ps1" oem/   # setup runs C:\OEM\settings.ps1
     [ -s password.txt ] || (umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(18))' > password.txt)
     [ -s vm_key ] || ssh-keygen -q -t ed25519 -N '' -C "coworker $VM" -f vm_key
     cp vm_key.pub oem/authorized_key.pub
@@ -230,7 +231,7 @@ create_locked() {
         echo "$OPENSSH_SHA256  oem/OpenSSH-Win64.zip.part" | sha256sum -c --quiet || { echo "vms: $OPENSSH_URL isn't the file the recipe pins" >&2; return 1; }
         mv oem/OpenSSH-Win64.zip.part oem/OpenSSH-Win64.zip
     fi
-    C=coworker-$VM
+    C=coworker-$VM   # TZ=UTC below: the guest's hardware clock is the container's time, and settings.ps1 tells Windows it's UTC
     cat > vm.env <<END
 # How projects reach this VM (the coworker README, "vm.env"), written by vms create from the recipe
 VM_OS="$VM_OS"
@@ -255,7 +256,7 @@ END
     set -- -v "$H/storage:/storage" -v "$H/oem:/oem"
     if [ -n "${ISO:-}" ] && [ -f "$HOMEDIR/downloads/$ISO" ]; then set -- "$@" -v "$HOMEDIR/downloads/$ISO:/boot.iso:ro"; fi
     docker run -d --name "$C" --device /dev/kvm --device /dev/net/tun --cap-add NET_ADMIN --stop-timeout 120 \
-        -e VERSION="$WIN_VERSION" -e RAM_SIZE="$RAM" -e CPU_CORES="$CPUS" -e DISK_SIZE="$DISK" \
+        -e TZ=UTC -e VERSION="$WIN_VERSION" -e RAM_SIZE="$RAM" -e CPU_CORES="$CPUS" -e DISK_SIZE="$DISK" \
         -e USERNAME="$USERNAME" -e PASSWORD="$(cat password.txt)" -e USER_PORTS=22 \
         -p "127.0.0.1:$WEB_PORT:8006" -p "127.0.0.1:$RDP_PORT:3389" -p "127.0.0.1:$SSH_PORT:22" \
         "$@" "$IMAGE" >/dev/null || return 1
@@ -298,7 +299,7 @@ guest_task() {  # guest_task NAME RESULT COMMAND: COMMAND as SYSTEM in a schedul
     done
 }
 restart_guest() {
-    echo "$VM: restarting, as the update asks"
+    echo "$VM: restarting, as ${1:-the update asks}"
     vssh yes 'shutdown /r /t 5' >/dev/null || true
     sleep "${COWORKER_VM_REBOOT_PAUSE:-90}"
     wait_ssh yes "${COWORKER_VM_BOOT_WAIT:-1800}"
@@ -332,9 +333,29 @@ lcu() {         # the recipe's last cumulative update (LCU_*), when the guest's 
     vssh yes 'Remove-Item C:\coworker\*.msu -ErrorAction SilentlyContinue' >/dev/null || true
 }
 
-update_rounds() { # the recipe's last cumulative update, then Windows Update as SYSTEM (update.ps1),
-                  # restarting as it asks, until nothing is left
+settings() {    # the recipe's settings for the guest (settings.ps1: UAC, the clock, sshd), as SYSTEM, and
+                # the restart the ones Windows reads only as it starts take. sshd is told to keep no
+                # penalty against the address the host's connections come from, as the guest sees it
+                # (through docker's port forwarding, the container's gateway): an SSH session says.
+    [ -f "$VM_HOME/settings.ps1" ] || return 0
+    from=$(vssh yes '($env:SSH_CONNECTION -split " ")[0]' | tr -d '\r' | tail -1)
+    case $from in
+        ''|*[!0-9A-Fa-f.:]*) echo "vms: $VM: an SSH session doesn't say the address it comes from (SSH_CONNECTION: '$from')" >&2; return 1 ;;
+    esac
+    to_guest "$VM_HOME/settings.ps1" || return 69
+    guest_task coworker-settings settings.result "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\coworker\\settings.ps1 $from" || return $?
+    printf '%s\n' "$VM: settings: $res"
+    case $res in
+        "DONE reboot=1 "*) restart_guest "its settings ask" || return $? ;;
+        "DONE reboot=0 "*) ;;
+        *) echo "vms: $VM: its settings couldn't be made ($res)" >&2; return 1 ;;
+    esac
+}
+
+update_rounds() { # the recipe's settings, its last cumulative update, then Windows Update as SYSTEM
+                  # (update.ps1), restarting as it asks, until nothing is left
     vssh yes 'New-Item -ItemType Directory -Force C:\coworker | Out-Null' >/dev/null || return 69
+    settings || return $?
     lcu || return $?
     i=0
     while [ "$i" -lt "${COWORKER_VM_UPDATE_ROUNDS:-8}" ]; do
@@ -384,7 +405,7 @@ update() {
     VM=$(basename "$1")
     [ -f "$DIR/$VM/vm.env" ] || { echo "vms: no $DIR/$VM/vm.env (README.md, \"vm.env\")" >&2; exit 1; }
     if [ -f "$RECIPES/$VM/update.ps1" ]; then          # the recipe's, also for a VM vms create didn't build
-        install -m 644 "$RECIPES/$VM/update.ps1" "$RECIPES/$VM/install-msu.ps1" "$DIR/$VM/"
+        install -m 644 "$RECIPES/$VM/update.ps1" "$RECIPES/$VM/install-msu.ps1" "$RECIPES/$VM/settings.ps1" "$DIR/$VM/"
     fi
     [ -f "$DIR/$VM/update.ps1" ] || { echo "vms: no update.ps1 for $VM: it has no recipe (README.md, \"VM recipes\")" >&2; exit 1; }
     lock "$VM" coworker -- update_locked
