@@ -307,7 +307,7 @@ restore_baseline() { # before a stopped VM is started: storage/'s files as basel
     for f in "$B"/*; do
         n=${f##*/}
         [ "$n" != saved ] || continue
-        mv -f "$VM_HOME/storage/.$n.restoring" "$VM_HOME/storage/$n" || { restore_failed; return 69; }
+        mv -fT "$VM_HOME/storage/.$n.restoring" "$VM_HOME/storage/$n" || { restore_failed; return 69; }   # -T: onto the name, never into a folder of that name
     done
     still_stopped restored || { restore_failed; return 69; }
     rm -f "$VM_HOME/restoring"

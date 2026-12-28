@@ -515,6 +515,81 @@ class Recipes(Case):
         self.assertEqual((self.tmp / "seen").read_text(), "a new disk\n")
         self.assertFalse((self.vm / "restoring").exists())
 
+    def test_a_restore_that_fails_while_renaming_leaves_its_mark_and_the_next_start_restores(self):
+        self.built()
+        self.use()
+        (self.vm / "storage" / "windows.vars").unlink()
+        (self.vm / "storage" / "windows.vars").mkdir()                     # the second rename can't be made
+        Path(self.env["FAKE_LOG"]).write_text("")
+        (self.tmp / "seen").unlink()
+        res = self.use(rc=69)
+        self.assertIn("win10: its baseline couldn't be restored, so it isn't started", res.stderr)
+        self.assertEqual(self.disk(), "a new disk\n")                       # the first was: the disk is part old, part new
+        self.assertTrue((self.vm / "storage" / "windows.vars").is_dir())
+        self.assertEqual(list((self.vm / "storage" / "windows.vars").iterdir()), [])   # nor moved into it
+        self.assertTrue((self.vm / "restoring").exists())
+        self.assertNotIn("docker start", self.log())
+        self.assertFalse((self.tmp / "seen").exists())
+        self.assertEqual(sorted(p.name for p in (self.vm / "storage").iterdir()), ["data.img", "vmctl.py", "windows.vars"])
+        self.use("--keep-state", rc=69)                                    # still not started on it
+        self.assertNotIn("docker start", self.log())
+        (self.vm / "storage" / "windows.vars").rmdir()
+        out = self.use("--keep-state").stdout
+        self.assertIn("the last restore didn't finish", out)
+        self.assertEqual((self.vm / "storage" / "windows.vars").read_text(), "its variables\n")
+        self.assertFalse((self.vm / "restoring").exists())
+
+    def test_a_save_killed_between_its_two_renames_loses_no_baseline(self):
+        self.built()
+        self.use()
+        (self.vm / "baseline").rename(self.vm / "baseline.old")            # the last one moved aside, the new one not yet in
+        (self.vm / "baseline.new").mkdir()
+        (self.vm / "baseline.new" / "data.img").write_text("a copy that was never finished\n")
+        out = self.use().stdout
+        self.assertIn("win10: restored to its baseline of", out)
+        self.assertEqual((self.tmp / "seen").read_text(), "a new disk\n")
+        self.assertEqual(self.disk("baseline"), "a new disk\n")
+        self.assertFalse((self.vm / "baseline.old").exists())
+        (self.vm / "storage" / "data.img").write_text("with the tools installed\n")
+        self.vms("baseline", "win10", "--yes", rc=0)                       # the next save clears the unfinished one
+        self.assertEqual(self.disk("baseline"), "with the tools installed\n")
+        self.assertEqual(sorted(p.name for p in self.vm.iterdir() if p.name.startswith("baseline")), ["baseline"])
+
+    def test_the_real_cp_keeps_a_sparse_disk_sparse_and_its_mode(self):
+        """The machine's own cp, by reflink where the tests' folder has it and in full where not: the disk's
+        holes, size, mode and time come through a save and a restore."""
+        self.built()
+        disk = self.vm / "storage" / "data.img"
+        size = 16 * 1024 * 1024
+        with disk.open("wb") as f:
+            f.write(b"the start of a disk")
+            f.truncate(size)
+        disk.chmod(0o640)
+        os.utime(disk, (1_700_000_000, 1_700_000_000))
+        if disk.stat().st_blocks * 512 >= size // 2:
+            self.skipTest("the tests' folder keeps no holes in a file")
+        env = {k: v for k, v in self.env.items() if k != "COWORKER_CP"}
+        if subprocess.run(["cp", "--reflink=always", str(self.vm / "vm.env"), str(self.tmp / "probe")], capture_output=True).returncode:
+            env["COWORKER_VM_FULL_COPY"] = "1"
+
+        def check(copy):
+            st = copy.stat()
+            self.assertEqual(st.st_size, size)
+            self.assertLess(st.st_blocks * 512, size // 2)
+            self.assertEqual(st.st_mode & 0o777, 0o640)
+            self.assertEqual(int(st.st_mtime), 1_700_000_000)
+            self.assertEqual(copy.read_bytes()[:19], b"the start of a disk")
+
+        res = subprocess.run(["sh", VMS, "baseline", "win10", "--yes"], capture_output=True, text=True, timeout=60, env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        check(self.vm / "baseline" / "data.img")
+        disk.write_text("left by a run\n")
+        disk.chmod(0o600)
+        d = self.project("one", {"vms": {"win10": {"os": WIN}}})
+        res = subprocess.run(["sh", VMS, "run", "win10", d, "--", "true"], capture_output=True, text=True, timeout=60, env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        check(disk)
+
     def test_a_vm_that_wont_start_after_its_restore_is_refused_as_before(self):
         self.built()
         res = self.use(rc=69, FAKE_NO_START="1")
