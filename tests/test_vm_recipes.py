@@ -732,6 +732,19 @@ class Recipes(Case):
         res = subprocess.run(["sh", "-euc", shell + "\nend_command; stop_started; echo ended"], capture_output=True, text=True)
         self.assertEqual((res.returncode, res.stdout), (0, "ended\n"), res.stderr)   # with nothing started yet, it ends nothing
 
+    def test_a_signal_between_the_commands_start_and_its_pid_being_noted_still_ends_it(self):
+        """The trap can run after "timeout ... &" and before "tpid=$!": tpid is empty, COMMAND is running. end_command
+        takes the shell's last background job for it. Here: the trap's functions, a job started, tpid left empty."""
+        text = (ROOT / "libexec" / "vms").read_text()
+        shell = ('tpid=""; fg=""; STARTED=0; ' + text[text.index("end_command() {"):text.index("baseline_locked() {")]
+                 + text[text.index("stop_started() {"):text.index("# -- building and updating")])
+        pid = self.tmp / "pid"
+        started = f"\ntimeout -k 30 300 sh -c 'echo $$ > {pid}; sleep 300' &\nwhile [ ! -s {pid} ]; do sleep 0.05; done\n"
+        res = subprocess.run(["sh", "-euc", shell + started + "end_command; stop_started; echo ended"], capture_output=True, text=True, timeout=60)
+        self.assertEqual((res.returncode, res.stdout), (0, "ended\n"), res.stderr)
+        self.assertTrue(self.gone(pid.read_text().strip()))                # COMMAND, and timeout's group with it
+        self.assertIn("tpid=${tpid:-${!:-}}", text)
+
     def test_a_command_that_exits_124_by_itself_is_a_command_that_failed_and_a_bad_deadline_is_refused(self):
         self.built()
         res = self.vms("baseline", "win10", "--yes", "--", "sh", "-c", "exit 124", rc=124)

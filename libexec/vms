@@ -433,7 +433,10 @@ baseline() {    # a human's call: it changes what every claimant's runs start fr
     lock "$VM" coworker -- baseline_locked "$@"
 }
 
-end_command() { # for the trap: end COMMAND, if it was started, and what it started (|| : for set -e)
+end_command() { # for the trap: end COMMAND, if it was started, and what it started (|| : for set -e).
+                # A signal between COMMAND's start and "tpid=$!" finds tpid still empty with COMMAND
+                # running: $! says so (timeout is the only job this script puts in the background)
+    tpid=${tpid:-${!:-}}
     [ -n "$tpid" ] || return 0
     kill "$tpid" 2>/dev/null || :
     wait "$tpid" 2>/dev/null || :
