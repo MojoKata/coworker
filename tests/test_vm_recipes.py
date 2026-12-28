@@ -28,13 +28,19 @@ case $1 in
     if [ -f "$FAKE_UP" ]; then s=running
     elif [ -f "$FAKE_EXISTS" ]; then s=exited
     else echo "Error: No such object" >&2; exit 1; fi
-    [ "$s" = running ] && code=0 || code=${FAKE_EXITCODE:-0}        # FAKE_EXITCODE: how its last stop ended
+    # how its last stop ended: 143 from a clean one, as the real image gives (dockurr's gracefulShutdown
+    # shuts the guest down and ends with the signal's code, 128 + 15); 0 if it never ran or was never
+    # stopped; FAKE_EXITCODE says otherwise (137: docker's kill when the stop timed out)
+    code=0
+    [ "$s" = running ] || code=${FAKE_EXITCODE:-$(cat "$FAKE_EXISTS.exit" 2>/dev/null || echo 0)}
     echo "${FAKE_STATUS:-$s}|${FAKE_POLICY-no}|$code" ;;
-  run) touch "$FAKE_UP" "$FAKE_EXISTS"            # a new container installs a disk into what's mounted as /storage
+  run) touch "$FAKE_UP" "$FAKE_EXISTS"; rm -f "$FAKE_EXISTS.exit"   # a new container installs a disk into what's mounted as /storage
     for a; do case $a in *:/storage) echo "a new disk" > "${a%:/storage}/data.img"; echo "its variables" > "${a%:/storage}/windows.vars" ;; esac; done ;;
   start) [ -z "${FAKE_NO_START:-}" ] || exit 1; touch "$FAKE_UP" "$FAKE_EXISTS" ;;
-  stop) [ -z "${FAKE_NO_STOP:-}" ] || exit 1; rm -f "$FAKE_UP" ;;
-  rm) rm -f "$FAKE_EXISTS" ;;
+  stop) [ -z "${FAKE_NO_STOP:-}" ] || exit 1
+    [ ! -f "$FAKE_UP" ] || echo "${FAKE_CLEAN_STOP:-143}" > "$FAKE_EXISTS.exit"
+    rm -f "$FAKE_UP" ;;
+  rm) rm -f "$FAKE_EXISTS" "$FAKE_EXISTS.exit" ;;
 esac
 """
 # ssh ... COMMAND: answers while FAKE_UP exists, as the Windows guest would
@@ -95,6 +101,13 @@ class Recipes(Case):
                         FAKE_UP=str(self.tmp / "up"),
                         FAKE_EXISTS=str(self.tmp / "exists"), FAKE_RESULTS=str(self.tmp / "results"), FAKE_BUILDS=str(self.tmp / "builds"),
                         FAKE_MSU="DONE exit=3010",
+                        # TO CHANGE WITH FINDING 1 (the second read of the baseline): the real image's clean
+                        # stop exits 143, which is the stand-in's own default, and vms takes only 0 for a
+                        # clean shutdown, so it would refuse every save there (51 of this class's tests
+                        # fail without this line). Until the owner says how a clean shutdown is told, the
+                        # tests' container exits 0; the tests named ..._finding_1 below run it as it
+                        # really is, and are expected to fail until then. Remove this line with the fix.
+                        FAKE_CLEAN_STOP="0",
                         FAKE_GUEST="10.0.19045.6456|22H2|Windows 10 Pro", COWORKER_VM_POLL="0.05", COWORKER_VM_UPDATE_WAIT="5",
                         COWORKER_VM_REBOOT_PAUSE="0", COWORKER_VM_BOOT_WAIT="5", COWORKER_VM_INSTALL_WAIT="5")
         shutil.copytree(ROOT / "vms", self.home / "recipes")
@@ -861,6 +874,41 @@ class Recipes(Case):
             self.assertIn(f"last stopped with exit code {code}", res.stderr)
         self.assertEqual(self.disk("baseline"), "a new disk\n")
         self.assertIn("by vms baseline", (self.vm / "baseline" / "saved").read_text())
+
+    # -- finding 1: the real image's clean stop (exit 143) must not refuse the save. Expected to fail
+    #    until vms tells a clean shutdown another way; then the marks go, and setUp's FAKE_CLEAN_STOP.
+
+    @unittest.expectedFailure
+    def test_create_saves_a_baseline_after_the_real_images_clean_stop_finding_1(self):
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        self.vms("create", "win10", "--yes", rc=0, FAKE_CLEAN_STOP="143")
+        self.assertIn("by vms create", (self.vm / "baseline" / "saved").read_text())
+
+    @unittest.expectedFailure
+    def test_update_saves_a_baseline_after_the_real_images_clean_stop_finding_1(self):
+        self.built()
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        self.vms("update", "win10", rc=0, FAKE_CLEAN_STOP="143")
+        self.assertIn("by vms update", (self.vm / "baseline" / "saved").read_text())
+
+    @unittest.expectedFailure
+    def test_baseline_saves_after_a_runs_clean_stop_of_the_real_image_finding_1(self):
+        self.built()
+        self.use(FAKE_CLEAN_STOP="143")                                    # the run stops the VM it started, cleanly
+        self.vms("baseline", "win10", "--yes", rc=0)
+        self.assertIn("by vms baseline", (self.vm / "baseline" / "saved").read_text())
+
+    def test_the_stand_ins_clean_stop_exits_as_the_real_image_does(self):
+        self.built()
+        stub = str(self.tmp / "stubs" / "docker")
+        env = {k: v for k, v in self.env.items() if k != "FAKE_CLEAN_STOP"}
+        fmt = "{{.State.Status}}|{{.HostConfig.RestartPolicy.Name}}|{{.State.ExitCode}}"
+        subprocess.run([stub, "start", "coworker-win10"], env=env, check=True)
+        subprocess.run([stub, "stop", "-t", "120", "coworker-win10"], env=env, check=True)
+        out = subprocess.run([stub, "inspect", "-f", fmt, "coworker-win10"], env=env, capture_output=True, text=True).stdout
+        self.assertEqual(out.strip(), "exited|no|143")
+        res = self.vms("baseline", "win10", "--yes", rc=1)                 # which vms, as it is, takes for unclean: these two lines go with finding 1
+        self.assertIn("last stopped with exit code 143", res.stderr)
 
     def test_without_reflink_a_baseline_is_refused_not_copied_in_full(self):
         self.built()
