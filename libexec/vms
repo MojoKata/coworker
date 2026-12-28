@@ -460,12 +460,15 @@ baseline_locked() { # baseline_locked [COMMAND [ARG...]]
         echo "vms: $VM didn't answer on SSH after its start, so ${1##*/} wasn't run: nothing is saved, and nothing in the guest was changed by it" >&2
         return 69
     fi
+    # what becomes of COMMAND's work when it isn't saved: it stays on the stopped disk until a start
+    # restores the baseline, so the two things that don't restore first are named
+    gone="the next vms run restores the baseline as it was, unless it says --keep-state (it then starts on what ${1##*/} left), and a plain vms baseline $VM --yes before a restore would save what ${1##*/} left"
     rc=0
     "$@" || rc=$?
     stop_started
     if [ "$rc" != 0 ]; then
         if [ "$based" = 1 ]; then
-            echo "vms: $VM: ${1##*/} exited $rc: nothing is saved, and the next run restores the baseline as it was" >&2
+            echo "vms: $VM: ${1##*/} exited $rc: nothing is saved; $gone" >&2
         else
             echo "vms: $VM: ${1##*/} exited $rc: nothing is saved. $VM has no baseline, so its disk is as ${1##*/} left it" >&2
         fi
@@ -473,7 +476,7 @@ baseline_locked() { # baseline_locked [COMMAND [ARG...]]
     fi
     save_baseline "vms baseline -- ${1##*/}" || {
         saved=$?
-        [ "$based" != 1 ] || echo "vms: $VM: what ${1##*/} did isn't saved: the next run restores the baseline as it was" >&2
+        [ "$based" != 1 ] || echo "vms: $VM: what ${1##*/} did isn't saved; $gone" >&2
         return "$saved"
     }
 }

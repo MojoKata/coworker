@@ -538,12 +538,20 @@ class Recipes(Case):
     def test_baseline_with_a_command_that_fails_saves_nothing(self):
         self.built()
         res = self.vms("baseline", "win10", "--yes", *self.tools("exit 7"), rc=7)
-        self.assertIn("sh exited 7: nothing is saved, and the next run restores the baseline as it was", res.stderr)
+        self.assertIn("sh exited 7: nothing is saved; the next vms run restores the baseline as it was, unless it says --keep-state", res.stderr)
+        self.assertIn("a plain vms baseline win10 --yes before a restore would save what sh left", res.stderr)
         self.assertEqual(self.disk("baseline"), "a new disk\n")
         self.assertIn("by vms create", (self.vm / "baseline" / "saved").read_text())
         self.assertFalse(Path(self.env["FAKE_UP"]).exists())               # stopped all the same
         self.assertEqual(self.disk(), "a new disk\nthe tools\n")
-        self.use()
+        self.use("--keep-state")                                           # the two exceptions the message names:
+        self.assertEqual((self.tmp / "seen").read_text(), "a new disk\nthe tools\n")   # a run that keeps the state starts on it,
+        self.vms("baseline", "win10", "--yes", *self.tools("exit 7"), rc=7)
+        self.vms("baseline", "win10", "--yes", rc=0)                       # and a plain save takes it
+        self.assertEqual(self.disk("baseline"), "a new disk\nthe tools\n")
+        (self.vm / "baseline" / "data.img").write_text("a new disk\n")
+        self.vms("baseline", "win10", "--yes", *self.tools("exit 7"), rc=7)
+        self.use()                                                         # any other run restores:
         self.assertEqual((self.tmp / "seen").read_text(), "a new disk\n")   # what it did is gone
 
     def test_baseline_with_a_command_says_so_when_the_vm_never_answers_and_the_command_never_ran(self):
@@ -564,10 +572,10 @@ class Recipes(Case):
         for end, said in (("forced", "the guest didn't shut down by itself"), ("killed", "doesn't show a stop that finished")):
             res = self.vms("baseline", "win10", "--yes", *self.tools(), rc=1, FAKE_END=end)
             self.assertIn(said, res.stderr)
-            self.assertIn("what sh did isn't saved: the next run restores the baseline as it was", res.stderr)
+            self.assertIn("what sh did isn't saved; the next vms run restores the baseline as it was, unless it says --keep-state", res.stderr)
             self.assertEqual(self.disk("baseline"), "a new disk\n")
             self.assertIn("Run it again, which starts from the baseline and stops the VM once more: vms baseline win10 --yes -- sh ...", res.stderr)
-            self.assertNotIn("--keep-state", res.stderr)                  # never a run and then a save by hand: a run could come between
+            self.assertNotIn("a vms run with --keep-state does both", res.stderr)   # never a run and then a save by hand: a run could come between
         shutil.rmtree(self.vm / "baseline")                                # with no baseline to start again from, it says that
         res = self.vms("baseline", "win10", "--yes", *self.tools(), rc=1, FAKE_END="killed")
         self.assertIn("win10 has no baseline to start again from, so its disk is as sh left it", res.stderr)
