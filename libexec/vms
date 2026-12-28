@@ -396,6 +396,19 @@ restore_failed() {
     echo "vms: $VM: its baseline couldn't be restored, so it isn't started" >&2
 }
 
+can_copy_storage() { # 1 unless each of the baseline's files is in storage/ and a reflink copy of it can be
+                     # made beside baseline/: a throwaway one, of the stopped VM. A VM with a baseline has
+                     # shown both by its restore; one with none yet would show neither until its first
+                     # save, after COMMAND's work
+    for f in $BASELINE; do
+        [ -f "$VM_HOME/storage/$f" ] || { echo "vms: $VM: no $VM_HOME/storage/$f to save" >&2; return 1; }
+    done
+    for f in $BASELINE; do
+        copy "$VM_HOME/storage/$f" "$VM_HOME/.reflink-probe" || return 1
+        rm -f "$VM_HOME/.reflink-probe"
+    done
+}
+
 baseline() {    # a human's call: it changes what every claimant's runs start from (exit 3 without --yes)
     [ $# -ge 1 ] || usage
     VM=$(basename "$1"); shift
@@ -454,6 +467,7 @@ baseline_locked() { # baseline_locked [COMMAND [ARG...]]
     AGAIN="Run it again, which starts from the baseline and stops the VM once more: vms baseline $VM --yes -- ${1##*/} ..."
     [ "$based" = 1 ] || AGAIN="$VM has no baseline to start again from, so its disk is as ${1##*/} left it. Run it again if ${1##*/} can be run twice (vms baseline $VM --yes -- ${1##*/} ...), or with a command that only checks the guest"
     restore_baseline || return $?
+    [ "$based" = 1 ] || can_copy_storage || return $?
     start_vm || return $?
     if ! wait_ssh yes "${COWORKER_VM_BOOT_WAIT:-900}"; then    # not COMMAND's failure: it was never run
         stop_started

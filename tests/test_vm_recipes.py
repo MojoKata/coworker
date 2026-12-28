@@ -622,6 +622,32 @@ class Recipes(Case):
         self.assertFalse((self.tmp / "found").exists())
         self.assertNotIn("docker stop", self.log())
 
+    def test_baseline_with_a_command_and_no_baseline_yet_tries_the_save_before_the_vm_is_started(self):
+        self.built()
+        shutil.rmtree(self.vm / "baseline")
+        Path(self.env["FAKE_LOG"]).write_text("")
+        res = self.vms("baseline", "win10", "--yes", *self.tools(), rc=1, FAKE_NO_REFLINK="1")   # a filesystem with no reflinks
+        self.assertIn("there is no copying in full instead", res.stderr)
+        self.assertNotIn("docker start", self.log())
+        self.assertFalse((self.tmp / "found").exists())                    # COMMAND's work isn't done for nothing
+        (self.vm / "storage" / "windows.vars").rename(self.vm / "storage" / "elsewhere")
+        Path(self.env["FAKE_LOG"]).write_text("")
+        res = self.vms("baseline", "win10", "--yes", *self.tools(), rc=1)  # a file of the baseline that isn't there
+        self.assertIn(f"no {self.vm}/storage/windows.vars to save", res.stderr)
+        self.assertNotIn("docker start", self.log())
+        self.assertNotIn("cp --reflink", self.log())
+        self.assertFalse((self.tmp / "found").exists())
+        (self.vm / "storage" / "elsewhere").rename(self.vm / "storage" / "windows.vars")
+        Path(self.env["FAKE_LOG"]).write_text("")
+        self.vms("baseline", "win10", "--yes", *self.tools(), rc=0)        # both there: tried, then done
+        log = self.log()
+        self.assertLess(log.index(f"{self.vm}/storage/windows.vars {self.vm}/.reflink-probe"), log.index("docker start"))
+        self.assertEqual(self.disk("baseline"), "a new disk\nthe tools\n")
+        self.assertEqual([p.name for p in self.vm.iterdir() if "probe" in p.name], [])
+        Path(self.env["FAKE_LOG"]).write_text("")
+        self.vms("baseline", "win10", "--yes", *self.tools(), rc=0)        # a VM with a baseline has shown both by its restore
+        self.assertNotIn("reflink-probe", self.log())
+
     def test_baseline_with_a_command_finishes_an_unfinished_restore_first(self):
         self.built()
         self.use()

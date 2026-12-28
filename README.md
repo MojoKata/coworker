@@ -361,7 +361,9 @@ that the VM's recipe names (`BASELINE` in `recipe.env`; for `win10`, `data.img`,
   restores it, what `COMMAND` did is still on the stopped disk: a run that says `--keep-state`
   starts on it, and a plain `vms baseline VM --yes` would save it. What would refuse
   the save anyway (a running VM, a restart policy, a recipe without its words, a container of
-  another image) is looked at before the VM is started, so `COMMAND`'s work isn't done for nothing.
+  another image; and for a VM with no baseline yet, a file of the baseline missing from `storage/`
+  or a filesystem without reflinks, found by a throwaway copy) is looked at before the VM is
+  started, so `COMMAND`'s work isn't done for nothing.
   No run comes in between, as one could between a `run --keep-state` and a `vms baseline`. For
   example, an installer copied to the guest and run there with the VM's own `scp.sh` and `ssh.sh`:
 
