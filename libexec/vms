@@ -7,9 +7,10 @@
 #   vms run     VM DIR [--keep-vm] [--keep-state] [--no-wait] -- COMMAND [ARG...]
 #                                                         the one call: claim VM with DIR's needs of
 #                                                         it, merge every claimant's, lock, and if it's
-#                                                         down restore its baseline (unless --keep-state)
-#                                                         and start it, check it, run COMMAND, stop it
-#                                                         if this run started it
+#                                                         down (or another project left it running: it
+#                                                         is stopped) restore its baseline (unless
+#                                                         --keep-state) and start it, check it, run
+#                                                         COMMAND, stop it if this run started it
 #   vms lock    VM PROJECT [--no-wait] -- COMMAND [ARG...]  run COMMAND holding VM's lock
 #   vms env     VM                                        how to reach VM, as assignments to eval
 #   vms list                                              every VM, its claims, and who holds it
@@ -22,7 +23,8 @@
 #
 # Beside each VM's folder (its README.md and vm.env): an empty VM.<project> per project that claims
 # it, and VM.lock, which names the holder while a run holds it. In a VM's folder, baseline/ holds the
-# copy of its disk that vms create, vms update and vms baseline save (README.md, "A VM's baseline").
+# copy of its disk that vms create, vms update and vms baseline save (README.md, "A VM's baseline"),
+# and left-running names the project whose --keep-vm left the VM running.
 set -eu
 HOMEDIR=${COWORKER_HOME:-$HOME/coworker}
 DIR=$HOMEDIR/vms
@@ -156,20 +158,37 @@ run_() {         # exit: 1 the host lacks a need (deps install), 65 the projects
 }
 
 run_locked() {  # under the lock: if the VM is down, restore its baseline and start it; check it,
-                # COMMAND, stop it if started here. A VM found running is never restored: its disk is
-                # in use, and whoever left it running (--keep-vm, for runs back to back) meant its state
+                # COMMAND, stop it if started here. A VM found running keeps its state only for the
+                # project whose --keep-vm left it so (for its runs back to back): another project's run
+                # stops it and starts from the baseline, as every run does
     eval "$(env_of "$VM")"
     export VM_HOME VM_OS VM_CONTAINER VM_SSH_HOST VM_SSH_PORT VM_SSH_USER VM_SSH_KEY VM_KNOWN_HOSTS
     STARTED=0; STATE=""
     if [ -n "$VM_CONTAINER" ]; then vm_state || return $?; fi
-    if [ "$STATE" = running ] && [ -e "$VM_HOME/restoring" ]; then
-        echo "vms: $VM is running on a disk whose restore didn't finish (it was started outside vms): stop it (docker stop -t 120 $VM_CONTAINER), and the next vms run restores it" >&2
-        return 69
+    if [ "$STATE" = running ] && has_baseline; then
+        who=$(cat "$VM_HOME/left-running" 2>/dev/null || true)
+        if [ -n "$who" ]; then by="left running by $who (--keep-vm)"; else by="running, and no project's --keep-vm left it so"; fi
+        take=0
+        if [ -e "$VM_HOME/restoring" ]; then
+            echo "$VM is running on a disk whose restore didn't finish (it was started outside vms): stopping it, to restore it"
+            take=1
+        elif [ "$who" = "$P" ]; then
+            echo "$VM is already running, left so by $P's own --keep-vm: not restored to its baseline, this run starts on the state it is in"
+        elif [ "$KEEPSTATE" = 1 ]; then
+            echo "$VM is $by: neither stopped nor restored (--keep-state), this run starts on the state it is in"
+        else
+            echo "$VM is $by: stopping it, so that this run starts from the baseline"
+            take=1
+        fi
+        if [ "$take" = 1 ]; then
+            docker stop -t 120 "$VM_CONTAINER" >/dev/null || { echo "vms: couldn't stop $VM_CONTAINER" >&2; return 69; }
+            vm_state || return $?
+            [ "$STATE" = stopped ] || { echo "vms: $VM: $VM_CONTAINER is still running after its stop" >&2; return 69; }
+        fi
     fi
-    if [ "$STATE" = running ]; then
-        [ ! -f "$VM_HOME/baseline/saved" ] || echo "$VM is already running (left so by --keep-vm, or started by hand): not restored to its baseline, this run starts on the state it is in"
-    elif [ -n "$VM_CONTAINER" ]; then
+    if [ "$STATE" = stopped ]; then
         restore_baseline || return $?
+        rm -f "$VM_HOME/left-running"                   # whoever left it running, it has been stopped since
         echo "starting $VM ($VM_CONTAINER)"
         docker start "$VM_CONTAINER" >/dev/null || { echo "vms: couldn't start $VM_CONTAINER" >&2; return 69; }
         STARTED=1
@@ -240,7 +259,8 @@ save_baseline() { # save_baseline BY: the stopped VM's BASELINE files into basel
     if [ -n "${VM_CONTAINER:-}" ]; then
         vm_state || return $?
         if [ "$STATE" = running ]; then
-            echo "vms: $VM is running: its baseline is saved from a stopped VM (docker stop -t 120 $VM_CONTAINER, once whoever left it running is done)" >&2
+            who=$(cat "$H/left-running" 2>/dev/null || true)
+            echo "vms: $VM is running${who:+, left so by $who (--keep-vm)}: its baseline is saved from a stopped VM (docker stop -t 120 $VM_CONTAINER, once whoever left it running is done)" >&2
             return 1
         fi
         no_restart_policy || return $?
@@ -354,7 +374,8 @@ stop_started() {
     [ "$STARTED" = 1 ] || return 0
     STARTED=0
     if [ "$KEEP" = 1 ]; then
-        echo "$VM left running (--keep-vm): stopping it is $P's"
+        printf '%s\n' "$P" > "$VM_HOME/left-running" || echo "vms: couldn't write $VM_HOME/left-running: the next run will stop $VM and restore it" >&2
+        echo "$VM left running (--keep-vm): stopping it is $P's. $P's next run finds its state; another project's stops it and starts from the baseline"
     else
         echo "stopping $VM (this run started it)"
         docker stop -t 120 "$VM_CONTAINER" >/dev/null || echo "vms: couldn't stop $VM_CONTAINER" >&2
@@ -614,7 +635,8 @@ update_locked() {
         # left, and the first baseline is a human's (vms baseline)
         BASED=1
         if [ "$STATE" = running ]; then
-            echo "vms: $VM is running: vms update starts from its baseline and saves the next one, and both take a stopped VM (docker stop -t 120 $VM_CONTAINER, once whoever left it running is done)" >&2
+            who=$(cat "$VM_HOME/left-running" 2>/dev/null || true)
+            echo "vms: $VM is running${who:+, left so by $who (--keep-vm)}: vms update starts from its baseline and saves the next one, and both take a stopped VM (docker stop -t 120 $VM_CONTAINER, once whoever left it running is done)" >&2
             return 1
         fi
         restore_baseline || return $?
