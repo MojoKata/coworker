@@ -5,12 +5,16 @@ baseline, restored by vms run before it starts a stopped VM. Against stand-ins f
 ssh-keyscan and cp (the reflink copy), as the other VM tests are."""
 
 import datetime
+import fcntl
 import hashlib
 import json
 import os
+import pty
 import re
+import select
 import shutil
 import subprocess
+import termios
 import time
 import sys
 import unittest
@@ -627,6 +631,38 @@ class Recipes(Case):
                              capture_output=True, text=True, timeout=60, env=self.env)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual((self.tmp / "read").read_text(), "an answer\n")
+
+    def test_baseline_with_a_command_reads_a_terminal_when_vms_is_given_one(self):
+        """COMMAND asks its question on the terminal vms runs on and reads the answer typed there. In a process
+        group of its own, as away from a terminal, it would be stopped at its first read, till the deadline."""
+        self.built()
+        master, slave = pty.openpty()
+        ask = ["--", "sh", "-c", f'printf "which version? "; read answer; echo "$answer" > {self.tmp}/read']
+        proc = subprocess.Popen(["sh", VMS, "baseline", "win10", "--yes", *ask], env={**self.env, "COWORKER_VM_COMMAND_WAIT": "20"},
+                                stdin=slave, stdout=slave, stderr=subprocess.PIPE, text=True, start_new_session=True,
+                                preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))    # the terminal is its session's own
+        os.close(slave)
+        seen = b""
+        deadline = time.time() + 30
+        while b"which version? " not in seen:
+            self.assertLess(time.time(), deadline, seen)
+            if select.select([master], [], [], 0.2)[0]:
+                seen += os.read(master, 1024)
+        os.write(master, b"3.13\n")
+        try:
+            err = proc.communicate(timeout=60)[1]
+        finally:
+            os.close(master)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual((self.tmp / "read").read_text(), "3.13\n")
+        self.assertIn("by vms baseline -- sh", (self.vm / "baseline" / "saved").read_text())
+
+    def test_the_commands_input_is_handed_over_in_a_way_every_sh_keeps(self):
+        """dash gives a background command /dev/null whatever "<&0" says (the tests' sh may be bash, which
+        doesn't): vms keeps its input as another descriptor and hands that over."""
+        text = (ROOT / "libexec" / "vms").read_text()
+        self.assertIn('exec 8<&0\n    timeout $fg -k 30 "$wait" "$@" <&8 8<&- &', text)
+        self.assertNotIn("<&0 &", text)
 
     def test_a_command_that_exits_124_by_itself_is_a_command_that_failed_and_a_bad_deadline_is_refused(self):
         self.built()

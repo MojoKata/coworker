@@ -471,11 +471,21 @@ baseline_locked() { # baseline_locked COMMAND [ARG...]
     # project's runs wait for, and an installer that waits for an answer no one gives would hold it
     # for good. timeout ends COMMAND and what it started (TERM, and KILL 30 s later) and exits 124;
     # a COMMAND that exits 124 by itself, before the deadline, is only a COMMAND that failed.
-    # timeout gives COMMAND a process group of its own, so a signal to vms (Ctrl-C, a kill) doesn't
-    # reach it: it runs in the background, with vms' input, and the trap ends it before the VM is stopped.
+    # timeout gives COMMAND a process group of its own, so that the deadline ends everything COMMAND
+    # started; a signal to vms (Ctrl-C, a kill) then doesn't reach it, so it runs in the background
+    # and the trap ends it before the VM is stopped. COMMAND reads what vms was given to read:
+    # - a shell gives a background command /dev/null to read, and in dash a "<&0" doesn't change
+    #   that (it is applied after), so vms' input is kept as fd 8 and handed over from there;
+    # - when that input is a terminal, a process group of its own couldn't read it (it would be
+    #   stopped at its first read, till the deadline), so there timeout leaves COMMAND in vms'
+    #   group (--foreground). The deadline then ends COMMAND itself and not what it started, which
+    #   is left to the person at the terminal, whose Ctrl-C reaches the whole group.
     rc=0; began=$(date +%s)
-    timeout -k 30 "$wait" "$@" <&0 &
+    fg=""; [ ! -t 0 ] || fg=--foreground
+    exec 8<&0
+    timeout $fg -k 30 "$wait" "$@" <&8 8<&- &
     tpid=$!
+    exec 8<&-
     trap 'kill "$tpid" 2>/dev/null || :; wait "$tpid" 2>/dev/null || :; stop_started; exit 130' INT TERM HUP   # || : for set -e
     wait "$tpid" || rc=$?
     trap 'stop_started; exit 130' INT TERM HUP
