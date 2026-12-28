@@ -600,6 +600,21 @@ class Recipes(Case):
         self.vms("create", "win10", "--yes", rc=0)                         # a new container: no one left it running
         self.assertFalse((self.vm / "left-running").exists())
 
+    def test_another_projects_running_vm_is_not_stopped_for_a_restore_its_restart_policy_refuses(self):
+        self.built()
+        self.use("--keep-vm")
+        Path(self.env["FAKE_LOG"]).write_text("")
+        (self.tmp / "seen").unlink()
+        res = self.use(project="two", rc=69, FAKE_POLICY="always")
+        self.assertIn("has the restart policy 'always'", res.stderr)
+        for word in ("docker stop", "docker start", "cp --reflink"):
+            self.assertNotIn(word, self.log())
+        self.assertTrue(Path(self.env["FAKE_UP"]).exists())               # one's VM is as one left it
+        self.assertEqual((self.vm / "left-running").read_text(), "one\n")
+        self.assertFalse((self.tmp / "seen").exists())
+        self.use(project="one", FAKE_POLICY="always")                      # and one's own run, which copies nothing, goes on
+        self.assertEqual((self.tmp / "seen").read_text(), "a new disk\nleft by a run\n")
+
     def test_another_projects_running_vm_that_wont_stop_is_not_run_on(self):
         self.built()
         self.use("--keep-vm")

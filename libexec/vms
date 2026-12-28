@@ -183,6 +183,7 @@ run_locked() {  # under the lock: if the VM is down, restore its baseline and st
             take=1
         fi
         if [ "$take" = 1 ]; then
+            no_restart_policy || return $?              # the restore would refuse it: before the VM is stopped for nothing
             docker stop -t 120 "$VM_CONTAINER" >/dev/null || { echo "vms: couldn't stop $VM_CONTAINER" >&2; return 69; }
             vm_state || return $?
             [ "$STATE" = stopped ] || { echo "vms: $VM: $VM_CONTAINER is still running after its stop" >&2; return 69; }
