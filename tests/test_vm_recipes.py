@@ -372,6 +372,28 @@ class Recipes(Case):
         self.assertNotIn("cp ", self.log())
         self.assertTrue(Path(self.env["FAKE_UP"]).exists())               # and it's left running
 
+    def test_update_of_a_vm_whose_recipe_names_no_baseline_takes_it_running_and_saves_nothing(self):
+        self.built()
+        recipe = self.home / "recipes" / "win10" / "recipe.env"
+        recipe.write_text("".join(line for line in recipe.read_text().splitlines(True) if not line.startswith("BASELINE=")))
+        was = (self.vm / "baseline" / "saved").read_text()
+        Path(self.env["FAKE_UP"]).touch()
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        self.vms("update", "win10", rc=0)
+        log = self.log()
+        self.assertIn("schtasks /run /tn coworker-update", log)
+        for word in ("cp --reflink", "docker start", "docker stop"):
+            self.assertNotIn(word, log)
+        self.assertTrue(Path(self.env["FAKE_UP"]).exists())               # found running, left running
+        self.assertEqual((self.vm / "baseline" / "saved").read_text(), was)
+        Path(self.env["FAKE_UP"]).unlink()                                 # and found stopped: started, stopped, not restored
+        Path(self.env["FAKE_LOG"]).write_text("")
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        out = self.vms("update", "win10", rc=0).stdout
+        self.assertNotIn("baseline", out)
+        self.assertIn("docker stop", self.log())
+        self.assertNotIn("cp --reflink", self.log())
+
     def test_an_update_whose_baseline_cant_be_saved_isnt_called_up_to_date(self):
         self.built()
         (self.vm / "updated").write_text("2026-01-01 10.0.19045.6456\n")
