@@ -705,6 +705,17 @@ class Recipes(Case):
         self.assertIn('exec 8<&0\n    timeout $fg -k 30 "$wait" "$@" <&8 8<&- 9>&- &', text)
         self.assertNotIn("<&0 &", text)
 
+    def test_the_commands_trap_is_set_before_the_command_is_started(self):
+        """A signal between COMMAND's start and a trap set after it would stop the VM under a running COMMAND."""
+        text = (ROOT / "libexec" / "vms").read_text()
+        trap, start = text.index("trap 'end_command; stop_started; exit 130' INT TERM HUP"), text.index('timeout $fg -k 30 "$wait" "$@"')
+        self.assertLess(text.index('tpid=""\n', trap - 40), trap)
+        self.assertLess(trap, start)
+        self.assertIn('[ -n "$tpid" ] || return 0', text[text.index("end_command() {"):text.index("end_group() {")])
+        shell = 'tpid=""; fg=""; STARTED=0; ' + text[text.index("end_command() {"):text.index("baseline_locked() {")] + text[text.index("stop_started() {"):text.index("# -- building and updating")]
+        res = subprocess.run(["sh", "-euc", shell + "\nend_command; stop_started; echo ended"], capture_output=True, text=True)
+        self.assertEqual((res.returncode, res.stdout), (0, "ended\n"), res.stderr)   # with nothing started yet, it ends nothing
+
     def test_a_command_that_exits_124_by_itself_is_a_command_that_failed_and_a_bad_deadline_is_refused(self):
         self.built()
         res = self.vms("baseline", "win10", "--yes", "--", "sh", "-c", "exit 124", rc=124)

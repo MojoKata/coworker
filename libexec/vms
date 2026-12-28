@@ -432,6 +432,12 @@ baseline() {    # a human's call: it changes what every claimant's runs start fr
     lock "$VM" coworker -- baseline_locked "$@"
 }
 
+end_command() { # for the trap: end COMMAND, if it was started, and what it started (|| : for set -e)
+    [ -n "$tpid" ] || return 0
+    kill "$tpid" 2>/dev/null || :
+    wait "$tpid" 2>/dev/null || :
+    end_group
+}
 end_group() {   # kill what is left of COMMAND's process group, which is timeout's own (its ID is timeout's
                 # PID) unless COMMAND ran on a terminal, in vms' group: there nothing is killed
     [ -z "$fg" ] || return 0
@@ -490,13 +496,17 @@ baseline_locked() { # baseline_locked COMMAND [ARG...]
     # group (something that ignored TERM, say). So when COMMAND is over, by any road, what is left of
     # its group is killed (end_group); and COMMAND is never given the VM's lock (fd 9, closed for
     # it), so nothing it leaves outside that group, or on a terminal, can hold the lock after vms.
+    # The trap is set before COMMAND is started, so no signal finds COMMAND running and the trap
+    # still the one from the VM's start, which would stop the VM under it; until timeout has a PID
+    # (tpid) there is nothing of COMMAND's to end.
     rc=0; began=$(date +%s)
     fg=""; [ ! -t 0 ] || fg=--foreground
+    tpid=""
+    trap 'end_command; stop_started; exit 130' INT TERM HUP
     exec 8<&0
     timeout $fg -k 30 "$wait" "$@" <&8 8<&- 9>&- &
     tpid=$!
     exec 8<&-
-    trap 'kill "$tpid" 2>/dev/null || :; wait "$tpid" 2>/dev/null || :; end_group; stop_started; exit 130' INT TERM HUP   # || : for set -e
     wait "$tpid" || rc=$?
     end_group
     trap 'stop_started; exit 130' INT TERM HUP
