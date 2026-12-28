@@ -890,6 +890,21 @@ class Recipes(Case):
         log.write_text(clean)
         self.vms("baseline", "win10", "--yes", rc=0)
 
+    def test_shutdown_completed_after_a_forced_end_doesnt_make_it_a_clean_one(self):
+        """The image's finish() prints "Shutdown completed!" at the end of every stop it was signalled for,
+        after it forced the guest's end too: the forced lines before it are what count."""
+        self.built()
+        log = Path(self.env["FAKE_EXISTS"] + ".log")
+        for forced in ("1 ❯ Windows is still running, sending SIGTERM... (95/100)\n",
+                       "1 ❯ Windows is still running, sending SIGTERM... (95/100)\n1 ❯ ERROR: Forcefully terminating Windows, reason: SIGTERM...\n"):
+            log.write_text("1 ❯ Received SIGTERM signal, sending ACPI shutdown signal...\n" + forced + "1 ❯ Shutdown completed!\n")
+            res = self.vms("baseline", "win10", "--yes", rc=1)
+            self.assertIn("the guest didn't shut down by itself", res.stderr)
+        for doc in (ROOT / "README.md", ROOT / "vms" / "win10" / "recipe.env"):   # and neither says a clean stop is what logs it
+            text = " ".join(doc.read_text().replace("#", " ").split())
+            self.assertIn("after a forced end too", text)
+            self.assertNotIn("a clean stop logs", text)
+
     def test_a_log_docker_wont_give_refuses_the_save(self):
         self.built()
         (self.vm / "storage" / "data.img").write_text("with the tools installed\n")
