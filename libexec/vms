@@ -18,8 +18,11 @@
 #                                                         replacing the one there (a human's call: --yes)
 #   vms update  VM                                        from its baseline: the recipe's settings, then
 #                                                         Windows Update until nothing is left, under the lock
-#   vms baseline VM [--yes]                               save the stopped VM's disk as its baseline, which
-#                                                         every later run starts from (a human's call: --yes)
+#   vms baseline VM [--yes] [-- COMMAND [ARG...]]         save the stopped VM's disk as its baseline, which
+#                                                         every later run starts from (a human's call: --yes).
+#                                                         With COMMAND: restore the baseline, start the VM,
+#                                                         run COMMAND (which installs what every project
+#                                                         needs), stop it, and save if COMMAND exited 0
 #
 # Beside each VM's folder (its README.md and vm.env): an empty VM.<project> per project that claims
 # it, and VM.lock, which names the holder while a run holds it. In a VM's folder, baseline/ holds the
@@ -29,7 +32,7 @@ set -eu
 HOMEDIR=${COWORKER_HOME:-$HOME/coworker}
 DIR=$HOMEDIR/vms
 RECIPES=$HOMEDIR/recipes
-USAGE="usage: vms run VM DIR [--keep-vm] [--keep-state] [--no-wait] -- COMMAND [ARG...] | claim VM PROJECT | release VM PROJECT | lock VM PROJECT [--no-wait] -- COMMAND [ARG...] | env VM | list | create VM [--yes] | update VM | baseline VM [--yes]"
+USAGE="usage: vms run VM DIR [--keep-vm] [--keep-state] [--no-wait] -- COMMAND [ARG...] | claim VM PROJECT | release VM PROJECT | lock VM PROJECT [--no-wait] -- COMMAND [ARG...] | env VM | list | create VM [--yes] | update VM | baseline VM [--yes] [-- COMMAND [ARG...]]"
 DEPS="$(cd "$(dirname "$0")" && pwd)/deps"
 usage() { echo "$USAGE" >&2; exit 2; }
 
@@ -246,19 +249,7 @@ shut_down_cleanly() { # 1 unless the container's log since its last start proves
                       # Anything else is no proof: a kill leaves no line, a QEMU that ended by itself
                       # another one, and a log docker won't give says nothing. The exit code doesn't
                       # tell: the image ends a clean stop with the signal's code (143), as a forced one
-    [ -n "${SHUTDOWN_CLEAN:-}" ] && [ -n "${SHUTDOWN_FORCED:-}" ] || {   # no words to look for is no proof
-        echo "vms: $VM: its recipe names what its baseline holds (BASELINE) but not how its image's log shows a clean end and a forced end (SHUTDOWN_CLEAN and SHUTDOWN_FORCED in $RECIPES/$VM/recipe.env): without them a disk the guest didn't close can't be told, and none is saved" >&2
-        return 1
-    }
-    # The words are one image's (SHUTDOWN_READ_FROM: its digest), so they say something only of a
-    # container that runs it: created from a reference pinned to that digest, or with it as its
-    # image's ID (as docker's containerd image store has it). A container of another image (one made
-    # before the recipe's pin moved, or by hand) may say its ends in other words.
-    case "$IMAGE_ID|$IMAGE_REF" in
-        "${SHUTDOWN_READ_FROM:-none named}|"*|*"@${SHUTDOWN_READ_FROM:-none named}") ;;
-        *) echo "vms: $VM: $VM_CONTAINER runs the image ${IMAGE_REF:-?} (${IMAGE_ID:-?}), and the recipe's words for a clean end and a forced end were read from ${SHUTDOWN_READ_FROM:-no image it names (SHUTDOWN_READ_FROM)}: its log can't be trusted to show either, so its disk isn't saved as the baseline (vms create $VM builds it from the recipe's image)" >&2
-           return 1 ;;
-    esac
+    can_prove_clean_end || return $?
     again="Start it and let vms stop it (a vms run with --keep-state does both), then: vms baseline $VM --yes"
     log=$(docker logs --since "$STARTEDAT" "$VM_CONTAINER" 2>&1) || {
         echo "vms: $VM: docker doesn't give $VM_CONTAINER's log, which says how the guest was shut down: its disk isn't saved as the baseline" >&2
@@ -273,6 +264,22 @@ shut_down_cleanly() { # 1 unless the container's log since its last start proves
         echo "vms: $VM: $VM_CONTAINER's log since its last start doesn't show a stop that finished (\"$SHUTDOWN_CLEAN\"): it was killed, lost power, was shut down from inside the guest, ended by itself, or was never started, and none of those proves the guest closed its disk, so it isn't saved as the baseline. $again" >&2
         return 1
     }
+}
+can_prove_clean_end() { # 1 unless the recipe has the words a clean end is proven by and the container runs their
+                        # image (after vm_state). What a save needs that is known before the VM is started
+    [ -n "${SHUTDOWN_CLEAN:-}" ] && [ -n "${SHUTDOWN_FORCED:-}" ] || {   # no words to look for is no proof
+        echo "vms: $VM: its recipe names what its baseline holds (BASELINE) but not how its image's log shows a clean end and a forced end (SHUTDOWN_CLEAN and SHUTDOWN_FORCED in $RECIPES/$VM/recipe.env): without them a disk the guest didn't close can't be told, and none is saved" >&2
+        return 1
+    }
+    # The words are one image's (SHUTDOWN_READ_FROM: its digest), so they say something only of a
+    # container that runs it: created from a reference pinned to that digest, or with it as its
+    # image's ID (as docker's containerd image store has it). A container of another image (one made
+    # before the recipe's pin moved, or by hand) may say its ends in other words.
+    case "$IMAGE_ID|$IMAGE_REF" in
+        "${SHUTDOWN_READ_FROM:-none named}|"*|*"@${SHUTDOWN_READ_FROM:-none named}") ;;
+        *) echo "vms: $VM: $VM_CONTAINER runs the image ${IMAGE_REF:-?} (${IMAGE_ID:-?}), and the recipe's words for a clean end and a forced end were read from ${SHUTDOWN_READ_FROM:-no image it names (SHUTDOWN_READ_FROM)}: its log can't be trusted to show either, so its disk isn't saved as the baseline (vms create $VM builds it from the recipe's image)" >&2
+           return 1 ;;
+    esac
 }
 no_restart_policy() { # 69 unless docker leaves the stopped container stopped: with a restart policy it may
                       # start it (when it exits, or the daemon starts) while its disk is being copied
@@ -396,27 +403,76 @@ baseline() {    # a human's call: it changes what every claimant's runs start fr
     [ $# -ge 1 ] || usage
     VM=$(basename "$1"); shift
     YES=0
-    [ "${1:-}" = --yes ] && YES=1
+    [ "${1:-}" = --yes ] && { YES=1; shift; }
     [ "${COWORKER_UNATTENDED:-}" = 1 ] && YES=1
+    case ${1:-} in
+        '') [ $# = 0 ] || usage ;;
+        --) shift; [ $# -gt 0 ] || usage ;;
+        *) usage ;;
+    esac
     [ -f "$DIR/$VM/vm.env" ] || { echo "vms: no $DIR/$VM/vm.env (README.md, \"vm.env\")" >&2; exit 1; }
     if [ "$YES" != 1 ]; then
         c=$(claims_of "$VM")
-        echo "vms baseline $VM saves $VM's disk as it is now (stopped) as its baseline, replacing the last one:" >&2
+        if [ $# -gt 0 ]; then
+            echo "vms baseline $VM -- COMMAND restores $VM's baseline, starts it, runs COMMAND in it, stops it and saves" >&2
+            echo "the result as its baseline, replacing the last one:" >&2
+        else
+            echo "vms baseline $VM saves $VM's disk as it is now (stopped) as its baseline, replacing the last one:" >&2
+        fi
         echo "every run starts from it, for every project that claims it:${c:- none yet}. A human's call:" >&2
-        echo "    vms baseline $VM --yes" >&2
+        echo "    vms baseline $VM --yes${1:+ -- COMMAND}" >&2
         exit 3
     fi
-    lock "$VM" coworker -- baseline_locked
+    lock "$VM" coworker -- baseline_locked "$@"
 }
 
-baseline_locked() {
+baseline_locked() { # baseline_locked [COMMAND [ARG...]]
     [ ! -f "$RECIPES/$VM/recipe.env" ] || . "$RECIPES/$VM/recipe.env"
     eval "$(env_of "$VM")"
-    if [ -e "$VM_HOME/restoring" ]; then
-        echo "vms: $VM: the last restore of its baseline didn't finish, so its disk is part old, part new: not saved (a vms run restores it)" >&2
+    if [ $# = 0 ]; then                                 # the stopped VM, as it is
+        if [ -e "$VM_HOME/restoring" ]; then
+            echo "vms: $VM: the last restore of its baseline didn't finish, so its disk is part old, part new: not saved (a vms run restores it)" >&2
+            return 1
+        fi
+        save_baseline "vms baseline"
+        return
+    fi
+    # With COMMAND, the one step that adds to what every run finds: from the baseline (or, with none
+    # yet, from the VM as it is), COMMAND's work in the started VM, a stop, and the save. What would
+    # refuse the save is looked at first, so COMMAND's work isn't done for nothing; and it is saved
+    # only if COMMAND exited 0 and the stop is proven clean.
+    export VM_HOME VM_OS VM_CONTAINER VM_SSH_HOST VM_SSH_PORT VM_SSH_USER VM_SSH_KEY VM_KNOWN_HOSTS
+    STARTED=0; KEEP=0; KEEPSTATE=0; P=coworker
+    [ -n "$VM_CONTAINER" ] || { echo "vms: $VM has no container for vms to start and stop (VM_CONTAINER in its vm.env): vms baseline $VM -- COMMAND needs one" >&2; return 1; }
+    [ -n "${BASELINE:-}" ] || { echo "vms: $VM: no recipe says what its baseline holds (BASELINE in $RECIPES/$VM/recipe.env)" >&2; return 1; }
+    vm_state || return $?
+    if [ "$STATE" = running ]; then
+        who=$(cat "$VM_HOME/left-running" 2>/dev/null || true)
+        echo "vms: $VM is running${who:+, left so by $who (--keep-vm)}: vms baseline $VM -- COMMAND starts from its baseline, which takes a stopped VM (docker stop -t 120 $VM_CONTAINER, once whoever left it running is done)" >&2
         return 1
     fi
-    save_baseline "vms baseline"
+    no_restart_policy || return $?
+    can_prove_clean_end || return $?
+    based=0; ! has_baseline || based=1
+    restore_baseline || return $?
+    start_vm || return $?
+    rc=0
+    wait_ssh yes "${COWORKER_VM_BOOT_WAIT:-900}" || rc=$?
+    [ "$rc" = 0 ] && { "$@" || rc=$?; }
+    stop_started
+    if [ "$rc" != 0 ]; then
+        if [ "$based" = 1 ]; then
+            echo "vms: $VM: ${1##*/} exited $rc: nothing is saved, and the next run restores the baseline as it was" >&2
+        else
+            echo "vms: $VM: ${1##*/} exited $rc: nothing is saved. $VM has no baseline, so its disk is as ${1##*/} left it" >&2
+        fi
+        return "$rc"
+    fi
+    save_baseline "vms baseline -- ${1##*/}" || {
+        saved=$?
+        [ "$based" != 1 ] || echo "vms: $VM: what ${1##*/} did isn't saved: the next run restores the baseline as it was" >&2
+        return "$saved"
+    }
 }
 
 stop_started() {

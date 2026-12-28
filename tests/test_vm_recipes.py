@@ -495,6 +495,112 @@ class Recipes(Case):
         self.assertEqual(sorted(p.name for p in self.vm.iterdir() if p.name.startswith("baseline")), ["baseline"])
         self.assertNotIn("vms baseline", (self.vm / "history").read_text())
 
+    # -- vms baseline VM --yes -- COMMAND: what every project needs, into the baseline in one step ----
+
+    def tools(self, *extra):
+        """A COMMAND that installs something in the guest: it notes the disk it found and how it reaches the VM."""
+        return ["--", "sh", "-c", f'cat "$VM_HOME/storage/data.img" > {self.tmp}/found; echo "$COWORKER_VM_LOCKED $VM_SSH_PORT $VM_SSH_USER $VM_SSH_KEY" > {self.tmp}/env; '
+                                  'echo "the tools" >> "$VM_HOME/storage/data.img"; ' + "".join(extra)]
+
+    def test_baseline_with_a_command_is_a_human_call_and_needs_its_command(self):
+        self.built()
+        res = self.vms("baseline", "win10", *self.tools(), rc=3)
+        self.assertIn("vms baseline win10 --yes -- COMMAND", res.stderr)
+        self.assertEqual(self.log(), "")
+        self.assertFalse((self.tmp / "found").exists())
+        self.vms("baseline", "win10", "--yes", "--", rc=2)
+        self.vms("baseline", "win10", "--yes", "sh", rc=2)                 # COMMAND comes after --
+        self.assertEqual(self.log(), "")
+
+    def test_baseline_with_a_command_restores_starts_runs_it_stops_and_saves(self):
+        self.built()
+        self.use()                                                         # a run's leftovers are on the disk
+        Path(self.env["FAKE_LOG"]).write_text("")
+        out = self.vms("baseline", "win10", "--yes", *self.tools(), rc=0).stdout
+        self.assertIn("win10: restored to its baseline of", out)
+        self.assertIn("win10: baseline saved (data.img windows.vars)", out)
+        self.assertEqual((self.tmp / "found").read_text(), "a new disk\n")   # COMMAND worked on the baseline, not the leftovers
+        self.assertEqual((self.tmp / "env").read_text().split(), ["win10", "2222", "tester", str(self.vm / "vm_key")])
+        self.assertEqual(self.disk("baseline"), "a new disk\nthe tools\n")
+        self.assertIn("by vms baseline -- sh", (self.vm / "baseline" / "saved").read_text())
+        log = self.log()
+        order = [log.index(f"cp --reflink=always --preserve=mode,timestamps {self.vm}/baseline/data.img"), log.index("docker start coworker-win10"),
+                 log.index("ssh echo up"), log.index("docker stop -t 120 coworker-win10"), log.index("docker logs --since"),
+                 log.index(f"cp --reflink=always --preserve=mode,timestamps {self.vm}/storage/data.img")]
+        self.assertEqual(order, sorted(order))
+        self.assertFalse(Path(self.env["FAKE_UP"]).exists())
+        self.assertEqual((self.home / "vms" / "win10.lock").read_text(), "")
+        self.use()                                                         # and every run starts from it
+        self.assertEqual((self.tmp / "seen").read_text(), "a new disk\nthe tools\n")
+        self.vms("baseline", "win10", *self.tools(), rc=0, COWORKER_UNATTENDED="1")
+        self.assertEqual(self.disk("baseline"), "a new disk\nthe tools\nthe tools\n")
+
+    def test_baseline_with_a_command_that_fails_saves_nothing(self):
+        self.built()
+        res = self.vms("baseline", "win10", "--yes", *self.tools("exit 7"), rc=7)
+        self.assertIn("sh exited 7: nothing is saved, and the next run restores the baseline as it was", res.stderr)
+        self.assertEqual(self.disk("baseline"), "a new disk\n")
+        self.assertIn("by vms create", (self.vm / "baseline" / "saved").read_text())
+        self.assertFalse(Path(self.env["FAKE_UP"]).exists())               # stopped all the same
+        self.assertEqual(self.disk(), "a new disk\nthe tools\n")
+        self.use()
+        self.assertEqual((self.tmp / "seen").read_text(), "a new disk\n")   # what it did is gone
+
+    def test_baseline_with_a_command_whose_stop_isnt_proven_clean_saves_nothing(self):
+        self.built()
+        for end, said in (("forced", "the guest didn't shut down by itself"), ("killed", "doesn't show a stop that finished")):
+            res = self.vms("baseline", "win10", "--yes", *self.tools(), rc=1, FAKE_END=end)
+            self.assertIn(said, res.stderr)
+            self.assertIn("what sh did isn't saved: the next run restores the baseline as it was", res.stderr)
+            self.assertEqual(self.disk("baseline"), "a new disk\n")
+
+    def test_baseline_with_a_command_makes_a_first_baseline_from_the_vm_as_it_is(self):
+        self.built()
+        shutil.rmtree(self.vm / "baseline")
+        (self.vm / "storage" / "data.img").write_text("the disk as it is\n")
+        Path(self.env["FAKE_LOG"]).write_text("")
+        out = self.vms("baseline", "win10", "--yes", *self.tools(), rc=0).stdout
+        self.assertIn("win10 has no baseline", out)
+        self.assertEqual((self.tmp / "found").read_text(), "the disk as it is\n")
+        self.assertEqual(self.disk("baseline"), "the disk as it is\nthe tools\n")
+        shutil.rmtree(self.vm / "baseline")
+        res = self.vms("baseline", "win10", "--yes", *self.tools("exit 1"), rc=1)
+        self.assertIn("win10 has no baseline, so its disk is as sh left it", res.stderr)
+        self.assertFalse((self.vm / "baseline").exists())
+
+    def test_baseline_with_a_command_looks_first_at_what_would_refuse_the_save(self):
+        self.built()
+        recipe = self.home / "recipes" / "win10" / "recipe.env"
+        text = recipe.read_text()
+        cases = (({"FAKE_POLICY": "always"}, 69, "restart policy 'always'", text),
+                 ({"FAKE_IMAGE_ID": "sha256:" + "ab" * 32, "FAKE_IMAGE_REF": "dockurr/windows:latest"}, 1, "runs the image dockurr/windows:latest", text),
+                 ({}, 1, "SHUTDOWN_CLEAN and SHUTDOWN_FORCED", "".join(l for l in text.splitlines(True) if not l.startswith("SHUTDOWN_CLEAN="))),
+                 ({}, 1, "no recipe says what its baseline holds", "".join(l for l in text.splitlines(True) if not l.startswith("BASELINE="))),
+                 ({"FAKE_INSPECT_FAILS": "1"}, 69, "docker doesn't say what state", text))
+        for env, rc, said, recipe_text in cases:
+            recipe.write_text(recipe_text)
+            Path(self.env["FAKE_LOG"]).write_text("")
+            res = self.vms("baseline", "win10", "--yes", *self.tools(), rc=rc, **env)
+            self.assertIn(said, res.stderr)
+            self.assertNotIn("docker start", self.log())                   # COMMAND's work isn't done for nothing
+            self.assertNotIn("cp --reflink", self.log())
+            self.assertFalse((self.tmp / "found").exists())
+        recipe.write_text(text)
+        Path(self.env["FAKE_UP"]).touch()                                  # nor on a VM someone left running
+        (self.vm / "left-running").write_text("one\n")
+        res = self.vms("baseline", "win10", "--yes", *self.tools(), rc=1)
+        self.assertIn("win10 is running, left so by one (--keep-vm)", res.stderr)
+        self.assertFalse((self.tmp / "found").exists())
+        self.assertNotIn("docker stop", self.log())
+
+    def test_baseline_with_a_command_finishes_an_unfinished_restore_first(self):
+        self.built()
+        self.use()
+        (self.vm / "restoring").touch()
+        self.vms("baseline", "win10", "--yes", *self.tools(), rc=0)
+        self.assertEqual((self.tmp / "found").read_text(), "a new disk\n")
+        self.assertFalse((self.vm / "restoring").exists())
+
     def test_baseline_refuses_a_running_vm_and_one_without_a_recipe(self):
         self.built()
         Path(self.env["FAKE_UP"]).touch()

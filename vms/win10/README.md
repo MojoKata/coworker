@@ -36,8 +36,9 @@ start`), and has no restart policy: `vms create` gives it none.
 
 **What the baseline holds for everyone** is Windows as the recipe sets and updates it, and the
 third-party tools the projects' runs use (Git for Windows, the pinned Python, and the like). The
-recipe doesn't install those: after a `create` they are installed in the guest, the VM is stopped,
-and `vms baseline win10 --yes` saves them. The VM's own `README.md` lists them, with their versions.
+recipe doesn't install those: after a `create` they are installed and saved in one step, `vms
+baseline win10 --yes -- COMMAND`, where `COMMAND` installs them over the VM's SSH (the coworker
+README has an example). The VM's own `README.md` lists them, with their versions.
 An `update` keeps them: it starts from the baseline and saves the next one.
 
 **What a run leaves** in the guest (its installed build, its files in `C:\Users\Public\<project>-…`,

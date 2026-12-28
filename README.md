@@ -246,7 +246,7 @@ ones, and a rebuild keeps them.
     vms list
     vms create  VM [--yes]
     vms update  VM
-    vms baseline VM [--yes]
+    vms baseline VM [--yes] [-- COMMAND [ARG...]]
 
 - **`run`** is the one call a project's script makes: `DIR` is the project's checkout. It
   1. claims the VM for the project (named after its checkout directory) with what the project needs of the VM
@@ -333,8 +333,7 @@ that the VM's recipe names (`BASELINE` in `recipe.env`; for `win10`, `data.img`,
 - **Saved** from the stopped VM, under its lock, by `vms create` and `vms update` when they finish,
   and by `vms baseline VM`. That last is a human's call, as `create` is: without `--yes` it says
   what it would replace and for which projects, and exits 3 (`COWORKER_UNATTENDED=1` counts as
-  yes). It's how a tool is added for everyone: install it in the guest (a run with `--keep-state
-  --keep-vm`, or by hand), stop the VM, then `vms baseline VM --yes`. It refuses a VM that is
+  yes). It saves the stopped VM as it is. It refuses a VM that is
   running (the copy would be of a disk in use), and one with no recipe to name the files. No save
   takes a disk the guest didn't close: a save needs proof of a clean end. Before it, `vms` reads
   the container's log since its last start (`docker logs --since` its `StartedAt`), which must
@@ -353,6 +352,23 @@ that the VM's recipe names (`BASELINE` in `recipe.env`; for `win10`, `data.img`,
   before the recipe's pin moved, or by hand. The container's exit code isn't read: the image ends
   a clean stop with 143, the signal's code, as it does a forced one. A new baseline replaces the last one
   whole, or not at all.
+- **A tool is added for everyone in one step:** `vms baseline VM --yes -- COMMAND [ARG...]`. Under
+  one hold of the lock it restores the baseline (a VM with none yet is used as it is), starts the
+  VM and waits for SSH, runs `COMMAND` as `vms run` runs one (`COWORKER_VM_LOCKED` and every `vms
+  env` setting exported), stops the VM, and saves the result as the baseline. It saves only if
+  `COMMAND` exited 0 and the stop is proven clean; otherwise nothing is saved, the exit is
+  `COMMAND`'s (or the save's), and the next run restores the baseline as it was. What would refuse
+  the save anyway (a running VM, a restart policy, a recipe without its words, a container of
+  another image) is looked at before the VM is started, so `COMMAND`'s work isn't done for nothing.
+  No run comes in between, as one could between a `run --keep-state` and a `vms baseline`. For
+  example, an installer copied to the guest and run there with the VM's own `scp.sh` and `ssh.sh`:
+
+      coworker/bin/vms baseline win10 --yes -- sh -c '
+          "$VM_HOME/scp.sh" python-3.13.1-amd64.exe "$VM_SSH_USER@127.0.0.1:C:/coworker/" &&
+          "$VM_HOME/ssh.sh" "C:\\coworker\\python-3.13.1-amd64.exe /quiet InstallAllUsers=1 PrependPath=1" &&
+          "$VM_HOME/ssh.sh" "python --version"'
+
+  The VM's own `README.md` lists what its baseline holds for everyone, so add the tool there too.
 - **Restored** by `vms run` before it starts a stopped VM, under the lock it holds: at the start of
   a run rather than its end, so a run that crashed or was killed never leaves its state for the
   next. It's said in the run's output (`win10: restored to its baseline of <when>`). `vms update`
@@ -544,7 +560,7 @@ change to every project's test machine: the machine's owner's call, through a PR
 
     vms create VM [--yes]
     vms update VM
-    vms baseline VM [--yes]     (A VM's baseline, above)
+    vms baseline VM [--yes] [-- COMMAND [ARG...]]     (A VM's baseline, above)
 
 - **`create`** builds the VM from its recipe, replacing the one in `vms/<vm>/`, under the VM's
   lock. Without `--yes` it says what it would replace and for which projects, and exits 3: it's a
