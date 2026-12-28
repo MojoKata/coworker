@@ -912,13 +912,26 @@ class Recipes(Case):
         self.assertIn("docker doesn't give coworker-win10's log", res.stderr)
         self.assertEqual(self.disk("baseline"), "a new disk\n")
 
-    def test_a_vm_whose_recipe_names_no_forced_end_is_saved_without_its_log(self):
+    def test_a_recipe_that_names_a_baseline_but_no_forced_end_saves_none(self):
         self.built()
+        (self.vm / "storage" / "data.img").write_text("with the tools installed\n")
         recipe = self.home / "recipes" / "win10" / "recipe.env"
         recipe.write_text("".join(line for line in recipe.read_text().splitlines(True) if not line.startswith("SHUTDOWN_FORCED=")))
         Path(self.env["FAKE_LOG"]).write_text("")
-        self.vms("baseline", "win10", "--yes", rc=0, FAKE_NO_LOGS="1")
-        self.assertNotIn("docker logs", self.log())
+        res = self.vms("baseline", "win10", "--yes", rc=1)
+        self.assertIn("not how its image's log shows a forced end (SHUTDOWN_FORCED", res.stderr)
+        self.assertNotIn("cp --reflink", self.log())
+        self.assertEqual(self.disk("baseline"), "a new disk\n")
+        (self.vm / "updated").write_text("2026-01-01 10.0.19045.6456\n")
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        res = self.vms("update", "win10", rc=1, FAKE_DISK=str(self.vm / "storage" / "data.img"))
+        self.assertIn("SHUTDOWN_FORCED", res.stderr)
+        self.assertEqual(self.disk("baseline"), "a new disk\n")
+        self.assertEqual((self.vm / "updated").read_text(), "2026-01-01 10.0.19045.6456\n")
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        res = self.vms("create", "win10", "--yes", rc=1)
+        self.assertIn("win10 is built, with no baseline", res.stderr)
+        self.assertFalse((self.vm / "baseline").exists())
 
     def test_the_forced_ends_words_were_read_from_the_image_the_recipe_pins(self):
         """The two phrases are the pinned image's own (its /run/utils.sh: lines 309 and 147 in this pin). A recipe

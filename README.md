@@ -342,7 +342,8 @@ that the VM's recipe names (`BASELINE` in `recipe.env`; for `win10`, `data.img`,
   `SHUTDOWN_FORCED`; the image's `Shutdown completed!` is no sign of a clean end by itself, since
   it prints that after a forced end too), or docker won't give the log, the
   save is refused (exit 1, the last baseline kept), and the VM is to be started and shut down once
-  more first. The container's exit code isn't read: the image ends a clean stop with 143, the
+  more first. A recipe that names `BASELINE` names `SHUTDOWN_FORCED` too: with no words to look
+  for, no save is made. The container's exit code isn't read: the image ends a clean stop with 143, the
   signal's code, as it does a forced one. A new baseline replaces the last one
   whole, or not at all.
 - **Restored** by `vms run` before it starts a stopped VM, under the lock it holds: at the start of

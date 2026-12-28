@@ -240,7 +240,10 @@ shut_down_cleanly() { # 1 when the container's log since its last start shows th
                       # guest's end (the recipe's SHUTDOWN_FORCED, an extended regular expression of what
                       # its image prints then), or can't be read. The exit code doesn't tell: the image
                       # ends a clean stop with the signal's code (143), as it does a forced one
-    [ -n "${SHUTDOWN_FORCED:-}" ] || return 0
+    [ -n "${SHUTDOWN_FORCED:-}" ] || {               # no words to look for is no sign of a clean end
+        echo "vms: $VM: its recipe names what its baseline holds (BASELINE) but not how its image's log shows a forced end (SHUTDOWN_FORCED in $RECIPES/$VM/recipe.env): without it a disk the guest didn't close can't be told, and none is saved" >&2
+        return 1
+    }
     log=$(docker logs --since "$STARTEDAT" "$VM_CONTAINER" 2>&1) || {
         echo "vms: $VM: docker doesn't give $VM_CONTAINER's log, which says how the guest was shut down: its disk isn't saved as the baseline" >&2
         return 1
