@@ -250,7 +250,9 @@ shut_down_cleanly() { # 1 unless the container's log since its last start proves
                       # another one, and a log docker won't give says nothing. The exit code doesn't
                       # tell: the image ends a clean stop with the signal's code (143), as a forced one
     can_prove_clean_end || return $?
-    again="Start it and let vms stop it (a vms run with --keep-state does both), then: vms baseline $VM --yes"
+    # what to do about a refusal: with a COMMAND, the whole step again, never a run and then a save
+    # by hand, between which another project's run could come (AGAIN, from baseline_locked)
+    again=${AGAIN:-"Start it and let vms stop it (a vms run with --keep-state does both), then: vms baseline $VM --yes"}
     log=$(docker logs --since "$STARTEDAT" "$VM_CONTAINER" 2>&1) || {
         echo "vms: $VM: docker doesn't give $VM_CONTAINER's log, which says how the guest was shut down: its disk isn't saved as the baseline" >&2
         return 1
@@ -449,6 +451,8 @@ baseline_locked() { # baseline_locked [COMMAND [ARG...]]
     no_restart_policy || return $?
     can_prove_clean_end || return $?
     based=0; ! has_baseline || based=1
+    AGAIN="Run it again, which starts from the baseline and stops the VM once more: vms baseline $VM --yes -- ${1##*/} ..."
+    [ "$based" = 1 ] || AGAIN="$VM has no baseline to start again from, so its disk is as ${1##*/} left it. Run it again if ${1##*/} can be run twice (vms baseline $VM --yes -- ${1##*/} ...), or with a command that only checks the guest"
     restore_baseline || return $?
     start_vm || return $?
     if ! wait_ssh yes "${COWORKER_VM_BOOT_WAIT:-900}"; then    # not COMMAND's failure: it was never run

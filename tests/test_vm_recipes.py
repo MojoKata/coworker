@@ -566,6 +566,14 @@ class Recipes(Case):
             self.assertIn(said, res.stderr)
             self.assertIn("what sh did isn't saved: the next run restores the baseline as it was", res.stderr)
             self.assertEqual(self.disk("baseline"), "a new disk\n")
+            self.assertIn("Run it again, which starts from the baseline and stops the VM once more: vms baseline win10 --yes -- sh ...", res.stderr)
+            self.assertNotIn("--keep-state", res.stderr)                  # never a run and then a save by hand: a run could come between
+        shutil.rmtree(self.vm / "baseline")                                # with no baseline to start again from, it says that
+        res = self.vms("baseline", "win10", "--yes", *self.tools(), rc=1, FAKE_END="killed")
+        self.assertIn("win10 has no baseline to start again from, so its disk is as sh left it", res.stderr)
+        self.assertNotIn("--keep-state", res.stderr)
+        self.use("--keep-state", FAKE_END="killed")                        # the plain save's advice is as it was
+        self.assertIn("a vms run with --keep-state does both", self.vms("baseline", "win10", "--yes", rc=1).stderr)
 
     def test_baseline_with_a_command_makes_a_first_baseline_from_the_vm_as_it_is(self):
         self.built()
