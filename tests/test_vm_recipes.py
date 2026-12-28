@@ -631,6 +631,22 @@ class Recipes(Case):
         self.assertTrue(self.lock_is_free())
         self.assertIn("by vms baseline -- sh", (self.vm / "baseline" / "saved").read_text())
 
+    def test_the_group_kill_is_in_a_form_every_sh_takes(self):
+        """dash's kill reads "-KILL -- -PID" as a bad number and kills nothing (bash takes it), which left what a
+        COMMAND had started alive, holding the caller's pipes: the form is "-s KILL -- -PID", tried here with
+        the machine's own sh on a process group."""
+        text = (ROOT / "libexec" / "vms").read_text()
+        self.assertIn('kill -s KILL -- "-$tpid"', text)
+        self.assertNotIn("kill -KILL --", text)
+        group = subprocess.Popen(["sleep", "300"], start_new_session=True)     # a group of its own, as timeout's is
+        try:
+            res = subprocess.run(["sh", "-c", 'kill -s KILL -- "-$1"', "sh", str(group.pid)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(group.wait(timeout=10), -signal.SIGKILL)
+        finally:
+            if group.poll() is None:
+                group.kill()
+
     def test_what_a_command_left_outside_its_group_cant_hold_the_vms_lock(self):
         self.built()
         pid = self.tmp / "pid"

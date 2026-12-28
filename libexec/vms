@@ -442,7 +442,7 @@ end_command() { # for the trap: end COMMAND, if it was started, and what it star
 end_group() {   # kill what is left of COMMAND's process group, which is timeout's own (its ID is timeout's
                 # PID) unless COMMAND ran on a terminal, in vms' group: there nothing is killed
     [ -z "$fg" ] || return 0
-    kill -KILL -- "-$tpid" 2>/dev/null || :
+    kill -s KILL -- "-$tpid" 2>/dev/null || :         # -s: dash's kill takes "-KILL -- -PID" for a bad number, and kills nothing
 }
 
 baseline_locked() { # baseline_locked COMMAND [ARG...]
