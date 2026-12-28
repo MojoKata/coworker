@@ -22,6 +22,8 @@ DOCKER = """#!/bin/sh
 echo "docker $*" >> "$FAKE_LOG"
 case $1 in
   inspect)                                        # vms' format: the state, the restart policy, the last exit's code
+    n=$(( $(cat "$FAKE_LOG.inspects" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE_LOG.inspects"
+    [ "$n" != "${FAKE_UP_AT_INSPECT:-}" ] || touch "$FAKE_UP"       # something outside vms starts the container
     [ -z "${FAKE_INSPECT_FAILS:-}" ] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
     if [ -f "$FAKE_UP" ]; then s=running
     elif [ -f "$FAKE_EXISTS" ]; then s=exited
@@ -533,6 +535,52 @@ class Recipes(Case):
                 self.assertIn("docker update --restart=no coworker-win10", err)
         self.use(FAKE_POLICY="")                                           # docker's other spelling of "no"
         self.assertEqual((self.tmp / "seen").read_text(), "a new disk\n")
+
+    def asks(self):
+        """Start counting vms' questions to docker again: FAKE_UP_AT_INSPECT names the one at which the container turns up running."""
+        Path(self.env["FAKE_LOG"] + ".inspects").unlink(missing_ok=True)
+        Path(self.env["FAKE_LOG"]).write_text("")
+        (self.tmp / "seen").unlink(missing_ok=True)
+
+    def test_a_container_started_outside_vms_before_the_restores_renames_keeps_its_whole_disk(self):
+        self.built()
+        self.use()
+        (self.vm / "storage" / "windows.vars").write_text("the run's variables\n")
+        self.asks()
+        res = self.use(rc=69, FAKE_UP_AT_INSPECT="2")                      # 1: the run's look, 2: before the renames
+        self.assertIn("coworker-win10 was started by something other than vms while its disk was being restored", res.stderr)
+        self.assertEqual(self.disk(), "a new disk\nleft by a run\n")        # neither file was replaced
+        self.assertEqual((self.vm / "storage" / "windows.vars").read_text(), "the run's variables\n")
+        self.assertEqual(sorted(p.name for p in (self.vm / "storage").iterdir()), ["data.img", "vmctl.py", "windows.vars"])
+        self.assertFalse((self.vm / "restoring").exists())
+        self.assertFalse((self.tmp / "seen").exists())
+        self.assertNotIn("docker start", self.log())
+
+    def test_a_container_started_outside_vms_during_the_renames_is_not_used(self):
+        self.built()
+        self.use()
+        self.asks()
+        res = self.use(rc=69, FAKE_UP_AT_INSPECT="3")                      # 3: after the renames
+        self.assertIn("started by something other than vms", res.stderr)
+        self.assertFalse((self.tmp / "seen").exists())                    # COMMAND never ran
+        self.assertTrue((self.vm / "restoring").exists())
+        res = self.use(rc=69)                                              # nor does the next run use it as "left running"
+        self.assertIn("running on a disk whose restore didn't finish", res.stderr)
+        self.assertFalse((self.tmp / "seen").exists())
+        self.assertNotIn("docker start", self.log())
+        Path(self.env["FAKE_UP"]).unlink()
+        self.use("--keep-state")
+        self.assertEqual((self.tmp / "seen").read_text(), "a new disk\n")
+        self.assertFalse((self.vm / "restoring").exists())
+
+    def test_a_container_started_outside_vms_during_a_save_leaves_the_last_baseline(self):
+        self.built()
+        (self.vm / "storage" / "data.img").write_text("with the tools installed\n")
+        self.asks()
+        res = self.vms("baseline", "win10", "--yes", rc=69, FAKE_UP_AT_INSPECT="2")   # 1: before the copies, 2: after
+        self.assertIn("started by something other than vms while its disk was being saved", res.stderr)
+        self.assertEqual(self.disk("baseline"), "a new disk\n")
+        self.assertEqual(sorted(p.name for p in self.vm.iterdir() if p.name.startswith("baseline")), ["baseline"])
 
     def test_without_reflink_a_baseline_is_refused_not_copied_in_full(self):
         self.built()

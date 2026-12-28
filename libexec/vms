@@ -162,6 +162,10 @@ run_locked() {  # under the lock: if the VM is down, restore its baseline and st
     export VM_HOME VM_OS VM_CONTAINER VM_SSH_HOST VM_SSH_PORT VM_SSH_USER VM_SSH_KEY VM_KNOWN_HOSTS
     STARTED=0; STATE=""
     if [ -n "$VM_CONTAINER" ]; then vm_state || return $?; fi
+    if [ "$STATE" = running ] && [ -e "$VM_HOME/restoring" ]; then
+        echo "vms: $VM is running on a disk whose restore didn't finish (it was started outside vms): stop it (docker stop -t 120 $VM_CONTAINER), and the next vms run restores it" >&2
+        return 69
+    fi
     if [ "$STATE" = running ]; then
         [ ! -f "$VM_HOME/baseline/saved" ] || echo "$VM is already running (left so by --keep-vm, or started by hand): not restored to its baseline, this run starts on the state it is in"
     elif [ -n "$VM_CONTAINER" ]; then
@@ -193,6 +197,13 @@ vm_state() {    # what docker says of the VM's container: STATE (running or stop
         exited|created) STATE=stopped ;;
         *) echo "vms: $VM: $VM_CONTAINER is neither running nor stopped (docker says: ${s%%|*})" >&2; return 69 ;;
     esac
+}
+still_stopped() { # still_stopped DOING: 69 when the container was started while its disk was copied. vms holds
+                  # the VM's lock, so only a start outside vms (docker start, a compose file) does that
+    vm_state || return $?
+    [ "$STATE" != stopped ] || return 0
+    echo "vms: $VM: $VM_CONTAINER was started by something other than vms while its disk was being $1: the container is started only through vms (README.md, \"A VM's baseline\")" >&2
+    return 69
 }
 no_restart_policy() { # 69 unless docker leaves the stopped container stopped: with a restart policy it may
                       # start it (when it exits, or the daemon starts) while its disk is being copied
@@ -244,6 +255,9 @@ save_baseline() { # save_baseline BY: the stopped VM's BASELINE files into basel
         fi
         copy "$H/storage/$f" "$H/baseline.new/$f" || { rm -rf "$H/baseline.new"; return 1; }
     done
+    if [ -n "${VM_CONTAINER:-}" ]; then               # the copies are of one stopped disk, or they aren't kept
+        still_stopped saved || { rm -rf "$H/baseline.new"; return 69; }
+    fi
     # each step is checked: under lock()'s "$@" || rc=$? the shell's set -e is off
     printf '%s  by %s\n' "$(date -u '+%Y-%m-%d %H:%M UTC')" "$1" > "$H/baseline.new/saved" || {
         echo "vms: $VM: couldn't write $H/baseline.new/saved: the last baseline stays" >&2
@@ -281,11 +295,17 @@ restore_baseline() { # before a stopped VM is started: storage/'s files as basel
         [ "$n" != saved ] || continue
         copy "$f" "$VM_HOME/storage/.$n.restoring" || { restore_failed; return 69; }
     done
+    # The files are renamed one at a time, so a container started between two renames would boot the
+    # disk of one save with the variables of another. It is looked at just before the renames (nothing
+    # is replaced yet: the disk is whole, as it was left) and just after (the mark stays: the VM is not
+    # used, and the next start restores again).
+    still_stopped restored || { restore_failed; rm -f "$VM_HOME/restoring"; return 69; }
     for f in "$B"/*; do
         n=${f##*/}
         [ "$n" != saved ] || continue
         mv -f "$VM_HOME/storage/.$n.restoring" "$VM_HOME/storage/$n" || { restore_failed; return 69; }
     done
+    still_stopped restored || { restore_failed; return 69; }
     rm -f "$VM_HOME/restoring"
     echo "$VM: restored to its baseline of $(cut -d' ' -f1-3 "$B/saved")"
 }

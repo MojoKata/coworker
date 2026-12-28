@@ -338,6 +338,13 @@ that the VM's recipe names (`BASELINE` in `recipe.env`; for `win10`, `data.img`,
 - **A restore that fails** (a full disk, say) stops the run with exit 69 before the VM is started,
   and no file of the disk is replaced until every one is copied, so no run sees a disk that is part
   old, part new. Until a restore has finished, the next start restores again, `--keep-state` or not.
+- **The container is started only through `vms`** (`vms run`, `vms update`), never by `docker
+  start`, a compose file or a restart policy: `vms` copies the disk of a stopped VM under its lock,
+  and a start from outside is the one thing the lock doesn't hold off. `vms` refuses to copy when
+  the container has a restart policy (exit 69, with `docker update --restart=no`), and it looks at
+  the container again around the copies: one started meanwhile stops the run or the save (exit 69),
+  a save keeps the last baseline, and a VM started while its files were being put back isn't used
+  until it has been stopped and restored again.
 - **A copy is a reflink** (`cp --reflink=always`): instant, and it costs only the blocks that change
   afterwards, so a 64 GB disk's baseline takes no time and, at first, no space. It needs a
   filesystem that has reflinks under `$COWORKER_HOME/vms` (XFS made with `reflink=1`, Btrfs; `xfs_info`

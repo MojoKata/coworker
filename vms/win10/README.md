@@ -31,6 +31,8 @@ so the container sees an installed Windows and never starts setup again.
 --yes` saves it on a human's say-so, and `vms run win10 ...` copies it back before it starts the
 stopped VM (the coworker README, "A VM's baseline"). Each copy is a reflink (`cp --reflink=always`),
 so the filesystem under `$COWORKER_HOME/vms` needs reflinks (`xfs_info` shows `reflink=1`).
+The copies are of a stopped VM, so `coworker-win10` is started only through `vms` (never `docker
+start`), and has no restart policy: `vms create` gives it none.
 
 **What the baseline holds for everyone** is Windows as the recipe sets and updates it, and the
 third-party tools the projects' runs use (Git for Windows, the pinned Python, and the like). The
