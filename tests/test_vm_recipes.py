@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -70,24 +71,24 @@ case $1 in
 esac
 """
 # ssh ... COMMAND: answers while FAKE_UP exists, as the Windows guest would
-SSH = """#!/bin/sh
+SSH = r"""#!/bin/sh
 for last; do :; done
 [ -f "$FAKE_UP" ] || { echo "ssh: connect to host: Connection refused" >&2; exit 255; }
-printf 'ssh %s\\n' "$last" >> "$FAKE_LOG"
+printf 'ssh %s\n' "$last" >> "$FAKE_LOG"
 case $last in
   "echo up") echo up ;;
-  *ssh_host_*) printf 'ssh-ed25519 AAAAguestkey\\r\\n' ;;
+  *ssh_host_*) printf 'ssh-ed25519 AAAAguestkey\r\n' ;;
   *Get-Content*update.result*)
     if [ -f "$FAKE_RESULTS" ] && [ -s "$FAKE_RESULTS" ]; then
       head -1 "$FAKE_RESULTS"; sed -i 1d "$FAKE_RESULTS"
     fi ;;
   *CurrentBuild*)
-    if [ -s "$FAKE_BUILDS" ]; then printf '%s\\r\\n' "$(head -1 "$FAKE_BUILDS")"; [ "$(wc -l < "$FAKE_BUILDS")" -gt 1 ] && sed -i 1d "$FAKE_BUILDS"
-    else printf '10.0.19045.6456\\r\\n'; fi ;;
+    if [ -s "$FAKE_BUILDS" ]; then printf '%s\r\n' "$(head -1 "$FAKE_BUILDS")"; [ "$(wc -l < "$FAKE_BUILDS")" -gt 1 ] && sed -i 1d "$FAKE_BUILDS"
+    else printf '10.0.19045.6456\r\n'; fi ;;
   *Get-Content*msu.result*) echo "$FAKE_MSU" ;;
-  *SSH_CONNECTION*) printf '%s\\r\\n' "${FAKE_FROM-172.17.0.1 51234 172.30.0.2 22}" | cut -d' ' -f1 ;;
+  *SSH_CONNECTION*) printf '%s\r\n' "${FAKE_FROM-172.17.0.1 51234 172.30.0.2 22}" | cut -d' ' -f1 ;;
   *Get-Content*settings.result*) echo "${FAKE_SETTINGS:-DONE reboot=0 changed=none}" ;;
-  *-Command\ -) cat > /dev/null; printf '%s\\r\\n' "$FAKE_GUEST" ;;
+  *-Command\ -) cat > /dev/null; printf '%s\r\n' "$FAKE_GUEST" ;;
   *"schtasks /run /tn coworker-update"*) [ -z "${FAKE_DISK:-}" ] || echo "updated" >> "$FAKE_DISK" ;;   # an update changes the disk
   *) ;;
 esac
@@ -154,6 +155,14 @@ class Recipes(Case):
         return p.read_text() if p.exists() else ""
 
     # -- vms create -----------------------------------------------------------------------------
+
+    def test_the_tests_sources_compile_without_a_warning(self):
+        """A stand-in's shell text with a backslash Python doesn't know (\\ before a space, say) is a SyntaxWarning
+        today and an error in a later Python: such a string is a raw one."""
+        for source in sorted((ROOT / "tests").glob("*.py")):
+            res = subprocess.run([sys.executable, "-W", "error", "-c", "import sys; compile(open(sys.argv[1]).read(), sys.argv[1], 'exec')",
+                                  str(source)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
 
     def test_create_is_a_human_call(self):
         res = self.vms("create", "win10", rc=3)
