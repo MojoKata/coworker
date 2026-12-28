@@ -244,6 +244,10 @@ save_baseline() { # save_baseline BY: the stopped VM's BASELINE files into basel
             return 1
         fi
         no_restart_policy || return $?
+        if [ "$EXITCODE" != 0 ]; then                 # docker stop -t 120 kills a guest that hasn't shut down by then (137)
+            echo "vms: $VM: $VM_CONTAINER last stopped with exit code $EXITCODE, not a clean shutdown (137: docker killed it, the guest not having shut down in the stop's 120 s): a disk Windows didn't close isn't saved as the baseline. Start it and let it shut down (a vms run with --keep-state does both), then: vms baseline $VM --yes" >&2
+            return 1
+        fi
     fi
     rm -rf "$H/baseline.new"
     mkdir "$H/baseline.new" || return 1

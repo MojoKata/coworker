@@ -28,7 +28,8 @@ case $1 in
     if [ -f "$FAKE_UP" ]; then s=running
     elif [ -f "$FAKE_EXISTS" ]; then s=exited
     else echo "Error: No such object" >&2; exit 1; fi
-    echo "${FAKE_STATUS:-$s}|${FAKE_POLICY-no}|0" ;;
+    [ "$s" = running ] && code=0 || code=${FAKE_EXITCODE:-0}        # FAKE_EXITCODE: how its last stop ended
+    echo "${FAKE_STATUS:-$s}|${FAKE_POLICY-no}|$code" ;;
   run) touch "$FAKE_UP" "$FAKE_EXISTS"            # a new container installs a disk into what's mounted as /storage
     for a; do case $a in *:/storage) echo "a new disk" > "${a%:/storage}/data.img"; echo "its variables" > "${a%:/storage}/windows.vars" ;; esac; done ;;
   start) [ -z "${FAKE_NO_START:-}" ] || exit 1; touch "$FAKE_UP" "$FAKE_EXISTS" ;;
@@ -581,6 +582,27 @@ class Recipes(Case):
         self.assertIn("started by something other than vms while its disk was being saved", res.stderr)
         self.assertEqual(self.disk("baseline"), "a new disk\n")
         self.assertEqual(sorted(p.name for p in self.vm.iterdir() if p.name.startswith("baseline")), ["baseline"])
+
+    def test_a_guest_docker_had_to_kill_is_not_saved_as_the_baseline(self):
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        res = self.vms("create", "win10", "--yes", rc=1, FAKE_EXITCODE="137")     # its stop timed out
+        self.assertIn("last stopped with exit code 137, not a clean shutdown", res.stderr)
+        self.assertIn("win10 is built, with no baseline", res.stderr)
+        self.assertFalse((self.vm / "baseline").exists())
+        self.assertNotIn("cp --reflink", self.log())
+        self.vms("baseline", "win10", "--yes", rc=0)                       # stopped cleanly since
+        (self.vm / "updated").write_text("2026-01-01 10.0.19045.6456\n")
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        res = self.vms("update", "win10", rc=1, FAKE_EXITCODE="137", FAKE_DISK=str(self.vm / "storage" / "data.img"))
+        self.assertIn("last stopped with exit code 137", res.stderr)
+        self.assertIn("the next run restores the one from before this update", res.stderr)
+        self.assertEqual(self.disk("baseline"), "a new disk\n")
+        self.assertEqual((self.vm / "updated").read_text(), "2026-01-01 10.0.19045.6456\n")
+        for code in ("137", "1", "255"):
+            res = self.vms("baseline", "win10", "--yes", rc=1, FAKE_EXITCODE=code)
+            self.assertIn(f"last stopped with exit code {code}", res.stderr)
+        self.assertEqual(self.disk("baseline"), "a new disk\n")
+        self.assertIn("by vms baseline", (self.vm / "baseline" / "saved").read_text())
 
     def test_without_reflink_a_baseline_is_refused_not_copied_in_full(self):
         self.built()
