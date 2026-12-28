@@ -21,26 +21,35 @@ VMS = str(ROOT / "libexec" / "vms")
 DOCKER = """#!/bin/sh
 echo "docker $*" >> "$FAKE_LOG"
 case $1 in
-  inspect)                                        # vms' format: the state, the restart policy, the last exit's code
+  inspect)                                        # vms' format: the state, the restart policy, when it was last started
     n=$(( $(cat "$FAKE_LOG.inspects" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE_LOG.inspects"
     [ "$n" != "${FAKE_UP_AT_INSPECT:-}" ] || touch "$FAKE_UP"       # something outside vms starts the container
     [ -z "${FAKE_INSPECT_FAILS:-}" ] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
     if [ -f "$FAKE_UP" ]; then s=running
     elif [ -f "$FAKE_EXISTS" ]; then s=exited
     else echo "Error: No such object" >&2; exit 1; fi
-    # how its last stop ended: 143 from a clean one, as the real image gives (dockurr's gracefulShutdown
-    # shuts the guest down and ends with the signal's code, 128 + 15); 0 if it never ran or was never
-    # stopped; FAKE_EXITCODE says otherwise (137: docker's kill when the stop timed out)
-    code=0
-    [ "$s" = running ] || code=${FAKE_EXITCODE:-$(cat "$FAKE_EXISTS.exit" 2>/dev/null || echo 0)}
-    echo "${FAKE_STATUS:-$s}|${FAKE_POLICY-no}|$code" ;;
-  run) touch "$FAKE_UP" "$FAKE_EXISTS"; rm -f "$FAKE_EXISTS.exit"   # a new container installs a disk into what's mounted as /storage
+    echo "${FAKE_STATUS:-$s}|${FAKE_POLICY-no}|T$(cat "$FAKE_EXISTS.started" 2>/dev/null || echo 0)" ;;
+  logs)                                           # logs --since T<n> NAME: the lines written since start number n
+    [ -z "${FAKE_NO_LOGS:-}" ] || { echo "Error response from daemon: configured logging driver does not support reading" >&2; exit 1; }
+    since=0; [ "$2" != --since ] || since=${3#T}
+    while read -r n line; do [ "$n" -lt "$since" ] || echo "$line"; done < "$FAKE_EXISTS.log" 2>/dev/null ;;
+  run) touch "$FAKE_UP" "$FAKE_EXISTS"; : > "$FAKE_EXISTS.log"; echo 1 > "$FAKE_EXISTS.started"   # a new container installs a disk into what's mounted as /storage
     for a; do case $a in *:/storage) echo "a new disk" > "${a%:/storage}/data.img"; echo "its variables" > "${a%:/storage}/windows.vars" ;; esac; done ;;
-  start) [ -z "${FAKE_NO_START:-}" ] || exit 1; touch "$FAKE_UP" "$FAKE_EXISTS" ;;
-  stop) [ -z "${FAKE_NO_STOP:-}" ] || exit 1
-    [ ! -f "$FAKE_UP" ] || echo "${FAKE_CLEAN_STOP:-143}" > "$FAKE_EXISTS.exit"
+  start) [ -z "${FAKE_NO_START:-}" ] || exit 1; touch "$FAKE_UP" "$FAKE_EXISTS"
+    echo $(( $(cat "$FAKE_EXISTS.started" 2>/dev/null || echo 0) + 1 )) > "$FAKE_EXISTS.started" ;;
+  stop) [ -z "${FAKE_NO_STOP:-}" ] || exit 1      # the image's own words (its /run/power.sh and /run/utils.sh), by start number
+    if [ -f "$FAKE_UP" ]; then
+      n=$(cat "$FAKE_EXISTS.started" 2>/dev/null || echo 0)
+      echo "$n ❯ Received SIGTERM, sending ACPI shutdown signal..." >> "$FAKE_EXISTS.log"
+      if [ -n "${FAKE_FORCED_STOP:-}" ]; then        # the guest didn't shut down in the image's wait
+        echo "$n ❯ Windows is still running, sending SIGTERM... (110/110)" >> "$FAKE_EXISTS.log"
+        echo "$n ❯ ERROR: Forcefully terminating Windows, reason: SIGTERM..." >> "$FAKE_EXISTS.log"
+      else
+        echo "$n ❯ Shutdown completed!" >> "$FAKE_EXISTS.log"
+      fi
+    fi
     rm -f "$FAKE_UP" ;;
-  rm) rm -f "$FAKE_EXISTS" "$FAKE_EXISTS.exit" ;;
+  rm) rm -f "$FAKE_EXISTS" "$FAKE_EXISTS.log" "$FAKE_EXISTS.started" ;;
 esac
 """
 # ssh ... COMMAND: answers while FAKE_UP exists, as the Windows guest would
@@ -101,13 +110,6 @@ class Recipes(Case):
                         FAKE_UP=str(self.tmp / "up"),
                         FAKE_EXISTS=str(self.tmp / "exists"), FAKE_RESULTS=str(self.tmp / "results"), FAKE_BUILDS=str(self.tmp / "builds"),
                         FAKE_MSU="DONE exit=3010",
-                        # TO CHANGE WITH FINDING 1 (the second read of the baseline): the real image's clean
-                        # stop exits 143, which is the stand-in's own default, and vms takes only 0 for a
-                        # clean shutdown, so it would refuse every save there (51 of this class's tests
-                        # fail without this line). Until the owner says how a clean shutdown is told, the
-                        # tests' container exits 0; the tests named ..._finding_1 below run it as it
-                        # really is, and are expected to fail until then. Remove this line with the fix.
-                        FAKE_CLEAN_STOP="0",
                         FAKE_GUEST="10.0.19045.6456|22H2|Windows 10 Pro", COWORKER_VM_POLL="0.05", COWORKER_VM_UPDATE_WAIT="5",
                         COWORKER_VM_REBOOT_PAUSE="0", COWORKER_VM_BOOT_WAIT="5", COWORKER_VM_INSTALL_WAIT="5")
         shutil.copytree(ROOT / "vms", self.home / "recipes")
@@ -854,61 +856,87 @@ class Recipes(Case):
         self.assertEqual(self.disk("baseline"), "a new disk\n")
         self.assertEqual(sorted(p.name for p in self.vm.iterdir() if p.name.startswith("baseline")), ["baseline"])
 
-    def test_a_guest_docker_had_to_kill_is_not_saved_as_the_baseline(self):
+    def test_a_guest_the_image_had_to_end_by_force_is_not_saved_as_the_baseline(self):
         Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
-        res = self.vms("create", "win10", "--yes", rc=1, FAKE_EXITCODE="137")     # its stop timed out
-        self.assertIn("last stopped with exit code 137, not a clean shutdown", res.stderr)
+        res = self.vms("create", "win10", "--yes", rc=1, FAKE_FORCED_STOP="1")    # the guest didn't shut down in time
+        self.assertIn("the guest didn't shut down by itself when coworker-win10 was last stopped", res.stderr)
+        self.assertIn("Forcefully terminating Windows", res.stderr)
         self.assertIn("win10 is built, with no baseline", res.stderr)
         self.assertFalse((self.vm / "baseline").exists())
         self.assertNotIn("cp --reflink", self.log())
-        self.vms("baseline", "win10", "--yes", rc=0)                       # stopped cleanly since
+        self.assertIn("docker logs --since T1 coworker-win10", self.log())
+        self.assertIn("the guest didn't shut down by itself", self.vms("baseline", "win10", "--yes", rc=1).stderr)
+        self.use("--keep-state")                                           # started and shut down cleanly since:
+        self.vms("baseline", "win10", "--yes", rc=0)                       # the forced end is before its last start
+        self.assertIn("docker logs --since T2 coworker-win10", self.log())
         (self.vm / "updated").write_text("2026-01-01 10.0.19045.6456\n")
         Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
-        res = self.vms("update", "win10", rc=1, FAKE_EXITCODE="137", FAKE_DISK=str(self.vm / "storage" / "data.img"))
-        self.assertIn("last stopped with exit code 137", res.stderr)
+        res = self.vms("update", "win10", rc=1, FAKE_FORCED_STOP="1", FAKE_DISK=str(self.vm / "storage" / "data.img"))
+        self.assertIn("is still running, sending SIGTERM", res.stderr + self.stub_log())
+        self.assertIn("the guest didn't shut down by itself", res.stderr)
         self.assertIn("the next run restores the one from before this update", res.stderr)
-        self.assertEqual(self.disk("baseline"), "a new disk\n")
+        self.assertEqual(self.disk("baseline"), "a new disk\nleft by a run\n")
         self.assertEqual((self.vm / "updated").read_text(), "2026-01-01 10.0.19045.6456\n")
-        for code in ("137", "1", "255"):
-            res = self.vms("baseline", "win10", "--yes", rc=1, FAKE_EXITCODE=code)
-            self.assertIn(f"last stopped with exit code {code}", res.stderr)
-        self.assertEqual(self.disk("baseline"), "a new disk\n")
         self.assertIn("by vms baseline", (self.vm / "baseline" / "saved").read_text())
 
-    # -- finding 1: the real image's clean stop (exit 143) must not refuse the save. Expected to fail
-    #    until vms tells a clean shutdown another way; then the marks go, and setUp's FAKE_CLEAN_STOP.
+    def test_either_of_the_images_two_lines_refuses_the_save(self):
+        self.built()
+        log = Path(self.env["FAKE_EXISTS"] + ".log")
+        clean = log.read_text()
+        for line in ("1 ❯ Windows is still running, sending SIGTERM... (1/110)", "1 ❯ ERROR: Forcefully terminating QEMU, reason: SIGTERM..."):
+            log.write_text(clean + line + "\n")
+            res = self.vms("baseline", "win10", "--yes", rc=1)
+            self.assertIn(line[2:], res.stderr)
+        log.write_text(clean)
+        self.vms("baseline", "win10", "--yes", rc=0)
 
-    @unittest.expectedFailure
+    def test_a_log_docker_wont_give_refuses_the_save(self):
+        self.built()
+        (self.vm / "storage" / "data.img").write_text("with the tools installed\n")
+        res = self.vms("baseline", "win10", "--yes", rc=1, FAKE_NO_LOGS="1")
+        self.assertIn("docker doesn't give coworker-win10's log", res.stderr)
+        self.assertEqual(self.disk("baseline"), "a new disk\n")
+
+    def test_a_vm_whose_recipe_names_no_forced_end_is_saved_without_its_log(self):
+        self.built()
+        recipe = self.home / "recipes" / "win10" / "recipe.env"
+        recipe.write_text("".join(line for line in recipe.read_text().splitlines(True) if not line.startswith("SHUTDOWN_FORCED=")))
+        Path(self.env["FAKE_LOG"]).write_text("")
+        self.vms("baseline", "win10", "--yes", rc=0, FAKE_NO_LOGS="1")
+        self.assertNotIn("docker logs", self.log())
+
+    def test_the_forced_ends_words_were_read_from_the_image_the_recipe_pins(self):
+        """The two phrases are the pinned image's own (its /run/utils.sh: lines 309 and 147 in this pin). A recipe
+        that moves IMAGE fails here until its shutdown scripts are read again and SHUTDOWN_READ_FROM follows."""
+        text = (ROOT / "vms" / "win10" / "recipe.env").read_text()
+        image = [line for line in text.splitlines() if line.startswith("IMAGE=")][0].split()[0]
+        read_from = [line for line in text.splitlines() if line.startswith("SHUTDOWN_READ_FROM=")][0].split("=", 1)[1]
+        self.assertEqual(image.split("@")[1], read_from)
+        self.assertEqual(read_from, "sha256:16fd7c39a3e48bb946d29c59dc6015942e5b900a1fa5d7e5552053bfc48ee2ea")
+        self.assertIn('SHUTDOWN_FORCED="is still running, sending SIGTERM|Forcefully terminating"', text)
+
+    # -- finding 1: the real image ends a clean stop with exit code 143, and a save goes by its log
+
     def test_create_saves_a_baseline_after_the_real_images_clean_stop_finding_1(self):
         Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
-        self.vms("create", "win10", "--yes", rc=0, FAKE_CLEAN_STOP="143")
+        self.vms("create", "win10", "--yes", rc=0)
         self.assertIn("by vms create", (self.vm / "baseline" / "saved").read_text())
+        self.assertIn("Shutdown completed!", self.stub_log())
 
-    @unittest.expectedFailure
     def test_update_saves_a_baseline_after_the_real_images_clean_stop_finding_1(self):
         self.built()
         Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
-        self.vms("update", "win10", rc=0, FAKE_CLEAN_STOP="143")
+        self.vms("update", "win10", rc=0)
         self.assertIn("by vms update", (self.vm / "baseline" / "saved").read_text())
 
-    @unittest.expectedFailure
     def test_baseline_saves_after_a_runs_clean_stop_of_the_real_image_finding_1(self):
         self.built()
-        self.use(FAKE_CLEAN_STOP="143")                                    # the run stops the VM it started, cleanly
+        self.use()                                                         # the run stops the VM it started, cleanly
         self.vms("baseline", "win10", "--yes", rc=0)
         self.assertIn("by vms baseline", (self.vm / "baseline" / "saved").read_text())
 
-    def test_the_stand_ins_clean_stop_exits_as_the_real_image_does(self):
-        self.built()
-        stub = str(self.tmp / "stubs" / "docker")
-        env = {k: v for k, v in self.env.items() if k != "FAKE_CLEAN_STOP"}
-        fmt = "{{.State.Status}}|{{.HostConfig.RestartPolicy.Name}}|{{.State.ExitCode}}"
-        subprocess.run([stub, "start", "coworker-win10"], env=env, check=True)
-        subprocess.run([stub, "stop", "-t", "120", "coworker-win10"], env=env, check=True)
-        out = subprocess.run([stub, "inspect", "-f", fmt, "coworker-win10"], env=env, capture_output=True, text=True).stdout
-        self.assertEqual(out.strip(), "exited|no|143")
-        res = self.vms("baseline", "win10", "--yes", rc=1)                 # which vms, as it is, takes for unclean: these two lines go with finding 1
-        self.assertIn("last stopped with exit code 143", res.stderr)
+    def stub_log(self):
+        return Path(self.env["FAKE_EXISTS"] + ".log").read_text()
 
     def test_without_reflink_a_baseline_is_refused_not_copied_in_full(self):
         self.built()

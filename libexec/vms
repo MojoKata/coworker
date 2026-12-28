@@ -214,15 +214,15 @@ start_vm() {    # start the stopped container. left-running goes first: it names
 }
 
 vm_state() {    # what docker says of the VM's container: STATE (running or stopped), POLICY (its restart
-                # policy) and EXITCODE (its last exit's). 69, with the reason, when docker doesn't say or
+                # policy) and STARTEDAT (when it was last started). 69, with the reason, when docker doesn't say or
                 # it is neither (restarting, paused, removing, dead): nothing is started, stopped, saved
                 # or restored on a guess, which a failed inspect read as "stopped" was
-    STATE=""; POLICY=""; EXITCODE=""
-    s=$(docker inspect -f '{{.State.Status}}|{{.HostConfig.RestartPolicy.Name}}|{{.State.ExitCode}}' "$VM_CONTAINER" 2>&1) || {
+    STATE=""; POLICY=""; STARTEDAT=""
+    s=$(docker inspect -f '{{.State.Status}}|{{.HostConfig.RestartPolicy.Name}}|{{.State.StartedAt}}' "$VM_CONTAINER" 2>&1) || {
         echo "vms: $VM: docker doesn't say what state $VM_CONTAINER is in${s:+ ($s)}" >&2
         return 69
     }
-    POLICY=${s#*|}; EXITCODE=${POLICY#*|}; POLICY=${POLICY%%|*}
+    POLICY=${s#*|}; STARTEDAT=${POLICY#*|}; POLICY=${POLICY%%|*}
     case ${s%%|*} in
         running) STATE=running ;;
         exited|created) STATE=stopped ;;
@@ -235,6 +235,20 @@ still_stopped() { # still_stopped DOING: 69 when the container was started while
     [ "$STATE" != stopped ] || return 0
     echo "vms: $VM: $VM_CONTAINER was started by something other than vms while its disk was being $1: the container is started only through vms (README.md, \"A VM's baseline\")" >&2
     return 69
+}
+shut_down_cleanly() { # 1 when the container's log since its last start shows that the image had to force the
+                      # guest's end (the recipe's SHUTDOWN_FORCED, an extended regular expression of what
+                      # its image prints then), or can't be read. The exit code doesn't tell: the image
+                      # ends a clean stop with the signal's code (143), as it does a forced one
+    [ -n "${SHUTDOWN_FORCED:-}" ] || return 0
+    log=$(docker logs --since "$STARTEDAT" "$VM_CONTAINER" 2>&1) || {
+        echo "vms: $VM: docker doesn't give $VM_CONTAINER's log, which says how the guest was shut down: its disk isn't saved as the baseline" >&2
+        return 1
+    }
+    forced=$(printf '%s\n' "$log" | grep -E -- "$SHUTDOWN_FORCED" | tail -1) || true
+    [ -n "$forced" ] || return 0
+    echo "vms: $VM: the guest didn't shut down by itself when $VM_CONTAINER was last stopped, and its image ended it (its log: $forced): a disk Windows didn't close isn't saved as the baseline. Start it and let it shut down (a vms run with --keep-state does both), then: vms baseline $VM --yes" >&2
+    return 1
 }
 no_restart_policy() { # 69 unless docker leaves the stopped container stopped: with a restart policy it may
                       # start it (when it exits, or the daemon starts) while its disk is being copied
@@ -276,10 +290,7 @@ save_baseline() { # save_baseline BY: the stopped VM's BASELINE files into basel
             return 1
         fi
         no_restart_policy || return $?
-        if [ "$EXITCODE" != 0 ]; then                 # docker stop -t 120 kills a guest that hasn't shut down by then (137)
-            echo "vms: $VM: $VM_CONTAINER last stopped with exit code $EXITCODE, not a clean shutdown (137: docker killed it, the guest not having shut down in the stop's 120 s): a disk Windows didn't close isn't saved as the baseline. Start it and let it shut down (a vms run with --keep-state does both), then: vms baseline $VM --yes" >&2
-            return 1
-        fi
+        shut_down_cleanly || return $?
     fi
     rm -rf "$H/baseline.new"
     mkdir "$H/baseline.new" || return 1

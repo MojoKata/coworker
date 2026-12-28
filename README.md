@@ -336,9 +336,13 @@ that the VM's recipe names (`BASELINE` in `recipe.env`; for `win10`, `data.img`,
   yes). It's how a tool is added for everyone: install it in the guest (a run with `--keep-state
   --keep-vm`, or by hand), stop the VM, then `vms baseline VM --yes`. It refuses a VM that is
   running (the copy would be of a disk in use), and one with no recipe to name the files. No save
-  takes a disk the guest didn't close: when the container's last exit wasn't clean (its exit code
-  isn't 0; 137 when `docker stop` gave up after its 120 s and killed it), the save is refused, and
-  the VM is to be started and shut down once more first. A new baseline replaces the last one
+  takes a disk the guest didn't close: before a save `vms` reads the container's log since its last start (`docker logs --since`
+  its `StartedAt`), and when that shows the image had to force the guest's end (for `win10`, a
+  line with `is still running, sending SIGTERM` or `Forcefully terminating`, the recipe's
+  `SHUTDOWN_FORCED`; a clean stop logs `Shutdown completed!`), or docker won't give the log, the
+  save is refused (exit 1, the last baseline kept), and the VM is to be started and shut down once
+  more first. The container's exit code isn't read: the image ends a clean stop with 143, the
+  signal's code, as it does a forced one. A new baseline replaces the last one
   whole, or not at all.
 - **Restored** by `vms run` before it starts a stopped VM, under the lock it holds: at the start of
   a run rather than its end, so a run that crashed or was killed never leaves its state for the
