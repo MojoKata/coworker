@@ -336,17 +336,22 @@ that the VM's recipe names (`BASELINE` in `recipe.env`; for `win10`, `data.img`,
   yes). It's how a tool is added for everyone: install it in the guest (a run with `--keep-state
   --keep-vm`, or by hand), stop the VM, then `vms baseline VM --yes`. It refuses a VM that is
   running (the copy would be of a disk in use), and one with no recipe to name the files. No save
-  takes a disk the guest didn't close: before a save `vms` reads the container's log since its last start (`docker logs --since`
-  its `StartedAt`), and when that shows the image had to force the guest's end (for `win10`, a
-  line with `is still running, sending SIGTERM` or `Forcefully terminating`, the recipe's
-  `SHUTDOWN_FORCED`; the image's `Shutdown completed!` is no sign of a clean end by itself, since
-  it prints that after a forced end too), or docker won't give the log, the
-  save is refused (exit 1, the last baseline kept), and the VM is to be started and shut down once
-  more first. A recipe that names `BASELINE` names `SHUTDOWN_FORCED` too: with no words to look
-  for, no save is made. The words are one image's, so the recipe names it (`SHUTDOWN_READ_FROM`,
-  the digest of the image they were read from), and a save is refused when the container runs
-  another: one made before the recipe's pin moved, or by hand. The container's exit code isn't read: the image ends a clean stop with 143, the
-  signal's code, as it does a forced one. A new baseline replaces the last one
+  takes a disk the guest didn't close: a save needs proof of a clean end. Before it, `vms` reads
+  the container's log since its last start (`docker logs --since` its `StartedAt`), which must
+  show the image's line for a stop that finished (the recipe's `SHUTDOWN_CLEAN`; for `win10`,
+  `Shutdown completed!`) and none of its lines for a forced end (`SHUTDOWN_FORCED`: `is still
+  running, sending SIGTERM` or `Forcefully terminating`; the image prints `Shutdown completed!`
+  after a forced end too, so that line alone proves nothing). Anything else refuses the save (exit
+  1, the last baseline kept): a container that was killed or lost power (no line at all), a QEMU
+  that ended by itself (`QEMU exited unexpectedly!`), a log docker won't give, a container never
+  started since it was made, and a recipe that names `BASELINE` without those words. So a guest
+  shut down from inside Windows can't be saved either: the image logs a finished stop only when it
+  was asked to stop, and `vms` always stops the VM itself before a save (`create`, `update` and
+  a run do). After a refusal the VM is started and stopped once more through `vms`, and saved
+  then. The words are one image's, so the recipe names it (`SHUTDOWN_READ_FROM`, the digest of the
+  image they were read from), and a save is refused when the container runs another: one made
+  before the recipe's pin moved, or by hand. The container's exit code isn't read: the image ends
+  a clean stop with 143, the signal's code, as it does a forced one. A new baseline replaces the last one
   whole, or not at all.
 - **Restored** by `vms run` before it starts a stopped VM, under the lock it holds: at the start of
   a run rather than its end, so a run that crashed or was killed never leaves its state for the

@@ -914,23 +914,56 @@ class Recipes(Case):
         self.use(FAKE_END="crashed")
         self.assertTrue(self.stub_log().endswith("4 ❯ ERROR: QEMU exited unexpectedly!\n"))
 
-    # The High of the third read, which waits on the owner: a save looks only for the image's words
-    # for a forced end, so an end the image never logged as one passes for clean. These two are
-    # expected to fail until a save asks for proof of a clean end; then the marks go.
+    # A save needs proof of a clean end (the High of the third read): an end the image never logged as
+    # a finished stop is not one.
 
-    @unittest.expectedFailure
     def test_a_killed_container_is_not_saved_as_the_baseline_the_third_reads_high(self):
         self.built()
         self.use(FAKE_END="killed")                                        # docker's kill, the OOM killer, power loss
         res = self.vms("baseline", "win10", "--yes", rc=1)
+        self.assertIn('log since its last start doesn\'t show a stop that finished ("Shutdown completed!")', res.stderr)
         self.assertEqual(self.disk("baseline"), "a new disk\n", res.stdout)
+        self.assertNotIn("cp --reflink", self.log().split("docker logs")[-1])
+        self.use("--keep-state")                                           # started and stopped through vms once more
+        self.vms("baseline", "win10", "--yes", rc=0)
+        self.assertEqual(self.disk("baseline"), "a new disk\nleft by a run\nleft by a run\n")
 
-    @unittest.expectedFailure
     def test_a_guest_whose_qemu_ended_by_itself_is_not_saved_as_the_baseline_the_third_reads_high(self):
         self.built()
         self.use(FAKE_END="crashed")
         res = self.vms("baseline", "win10", "--yes", rc=1)
+        self.assertIn("doesn't show a stop that finished", res.stderr)
         self.assertEqual(self.disk("baseline"), "a new disk\n", res.stdout)
+
+    def test_a_container_never_stopped_through_its_image_since_its_last_start_is_not_saved(self):
+        self.built()
+        stub = str(self.tmp / "stubs" / "docker")
+        subprocess.run([stub, "start", "coworker-win10"], env=self.env, check=True)   # started by hand,
+        Path(self.env["FAKE_UP"]).unlink()                                 # and shut down from inside Windows: no line
+        res = self.vms("baseline", "win10", "--yes", rc=1)
+        self.assertIn("was shut down from inside the guest", res.stderr)
+        self.assertEqual(self.disk("baseline"), "a new disk\n")
+
+    def test_an_update_or_a_create_whose_stop_isnt_proven_clean_saves_none(self):
+        self.built()
+        (self.vm / "updated").write_text("2026-01-01 10.0.19045.6456\n")
+        for end in ("killed", "crashed", "forced"):
+            Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+            res = self.vms("update", "win10", rc=1, FAKE_END=end, FAKE_DISK=str(self.vm / "storage" / "data.img"))
+            self.assertIn("the next run restores the one from before this update", res.stderr)
+            self.assertEqual(self.disk("baseline"), "a new disk\n")
+            self.assertEqual((self.vm / "updated").read_text(), "2026-01-01 10.0.19045.6456\n")
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        res = self.vms("create", "win10", "--yes", rc=1, FAKE_END="killed")
+        self.assertIn("win10 is built, with no baseline", res.stderr)
+        self.assertFalse((self.vm / "baseline").exists())
+
+    def test_a_recipe_without_its_images_clean_line_saves_none(self):
+        self.built()
+        recipe = self.home / "recipes" / "win10" / "recipe.env"
+        recipe.write_text("".join(line for line in recipe.read_text().splitlines(True) if not line.startswith("SHUTDOWN_CLEAN=")))
+        res = self.vms("baseline", "win10", "--yes", rc=1)
+        self.assertIn("SHUTDOWN_CLEAN and SHUTDOWN_FORCED", res.stderr)
 
     def test_either_of_the_images_two_lines_refuses_the_save(self):
         self.built()
@@ -972,7 +1005,7 @@ class Recipes(Case):
         recipe.write_text("".join(line for line in recipe.read_text().splitlines(True) if not line.startswith("SHUTDOWN_FORCED=")))
         Path(self.env["FAKE_LOG"]).write_text("")
         res = self.vms("baseline", "win10", "--yes", rc=1)
-        self.assertIn("not how its image's log shows a forced end (SHUTDOWN_FORCED", res.stderr)
+        self.assertIn("not how its image's log shows a clean end and a forced end (SHUTDOWN_CLEAN and SHUTDOWN_FORCED", res.stderr)
         self.assertNotIn("cp --reflink", self.log())
         self.assertEqual(self.disk("baseline"), "a new disk\n")
         (self.vm / "updated").write_text("2026-01-01 10.0.19045.6456\n")
@@ -1031,6 +1064,7 @@ class Recipes(Case):
         self.assertEqual(image.split("@")[1], read_from)
         self.assertEqual(read_from, "sha256:16fd7c39a3e48bb946d29c59dc6015942e5b900a1fa5d7e5552053bfc48ee2ea")
         self.assertIn('SHUTDOWN_FORCED="is still running, sending SIGTERM|Forcefully terminating"', text)
+        self.assertIn('SHUTDOWN_CLEAN="Shutdown completed!"', text)
 
     # -- finding 1: the real image ends a clean stop with exit code 143, and a save goes by its log
 
