@@ -108,6 +108,12 @@ echo "[127.0.0.1]:2222 ssh-rsa AAAAnotnamedbytheguest"
 SCP = """#!/bin/sh
 echo "scp $*" >> "$FAKE_LOG"
 """
+# ps -o tpgid= -o pgid= -p PID: the machine's own, unless FAKE_PS says which group the terminal reads for and
+# which is vms' ("4242 4343": vms in a terminal's background)
+PS = """#!/bin/sh
+[ -z "${FAKE_PS:-}" ] || { echo "$FAKE_PS"; exit 0; }
+exec env PATH=/usr/bin:/bin ps "$@"
+"""
 # cp --reflink=always --preserve=... FROM TO: a plain copy, unless
 # the filesystem is to have no reflink (FAKE_NO_REFLINK) or FROM is the file whose copy is to fail
 # part way (FAKE_CP_FAIL, a part of its path). FAKE_SAVED_BLOCKED: the note "saved" can't be written
@@ -128,7 +134,7 @@ class Recipes(Case):
     def setUp(self):
         super().setUp()
         stubs = self.tmp / "stubs"
-        for name, text in (("docker", DOCKER), ("ssh", SSH), ("ssh-keyscan", KEYSCAN), ("scp", SCP), ("fake-cp", CP)):
+        for name, text in (("docker", DOCKER), ("ssh", SSH), ("ssh-keyscan", KEYSCAN), ("scp", SCP), ("fake-cp", CP), ("ps", PS)):
             (stubs / name).write_text(text)
             (stubs / name).chmod(0o755)
         self.env.update(COWORKER_SSH=str(stubs / "ssh"), COWORKER_SCP=str(stubs / "scp"),
@@ -689,30 +695,63 @@ class Recipes(Case):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual((self.tmp / "read").read_text(), "an answer\n")
 
+    def on_a_terminal(self, command, typed, stdin=None, **env):
+        """vms baseline win10 --yes -- sh -c COMMAND in the foreground of a terminal of its own (a pseudo-terminal: its
+        output, and its input unless STDIN is given). TYPED is typed there once COMMAND has asked "which version? "."""
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(["sh", VMS, "baseline", "win10", "--yes", "--", "sh", "-c", command], env={**self.env, "COWORKER_VM_COMMAND_WAIT": "20", **env},
+                                stdin=slave if stdin is None else stdin, stdout=slave, stderr=subprocess.PIPE, text=True, start_new_session=True,
+                                preexec_fn=lambda: fcntl.ioctl(1, termios.TIOCSCTTY, 0))    # the terminal is its session's own
+        os.close(slave)
+        seen = b""
+        deadline = time.time() + 30
+        try:
+            while b"which version? " not in seen:
+                self.assertLess(time.time(), deadline, seen)
+                if select.select([master], [], [], 0.2)[0]:
+                    seen += os.read(master, 1024)
+            os.write(master, typed)
+            err = proc.communicate(timeout=60)[1]
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            os.close(master)
+        return proc.returncode, err
+
     def test_baseline_with_a_command_reads_a_terminal_when_vms_is_given_one(self):
         """COMMAND asks its question on the terminal vms runs on and reads the answer typed there. In a process
         group of its own, as away from a terminal, it would be stopped at its first read, till the deadline."""
         self.built()
-        master, slave = pty.openpty()
-        ask = ["--", "sh", "-c", f'printf "which version? "; read answer; echo "$answer" > {self.tmp}/read']
-        proc = subprocess.Popen(["sh", VMS, "baseline", "win10", "--yes", *ask], env={**self.env, "COWORKER_VM_COMMAND_WAIT": "20"},
-                                stdin=slave, stdout=slave, stderr=subprocess.PIPE, text=True, start_new_session=True,
-                                preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))    # the terminal is its session's own
-        os.close(slave)
-        seen = b""
-        deadline = time.time() + 30
-        while b"which version? " not in seen:
-            self.assertLess(time.time(), deadline, seen)
-            if select.select([master], [], [], 0.2)[0]:
-                seen += os.read(master, 1024)
-        os.write(master, b"3.13\n")
-        try:
-            err = proc.communicate(timeout=60)[1]
-        finally:
-            os.close(master)
-        self.assertEqual(proc.returncode, 0, err)
+        rc, err = self.on_a_terminal(f'printf "which version? "; read answer; echo "$answer" > {self.tmp}/read', b"3.13\n")
+        self.assertEqual(rc, 0, err)
         self.assertEqual((self.tmp / "read").read_text(), "3.13\n")
         self.assertIn("by vms baseline -- sh", (self.vm / "baseline" / "saved").read_text())
+
+    def test_baseline_with_a_command_can_ask_on_the_terminal_whatever_vms_was_given_to_read(self):
+        """vms run from a terminal with its input from a file (or a pipe): COMMAND still reads that input, and a
+        question it asks on /dev/tty is answered there. What counts is that vms is in its terminal's foreground."""
+        self.built()
+        (self.tmp / "given").write_text("from a file\n")
+        ask = f'printf "which version? " > /dev/tty; read answer < /dev/tty; echo "$answer" > {self.tmp}/read; cat > {self.tmp}/piped'
+        with (self.tmp / "given").open() as given:
+            rc, err = self.on_a_terminal(ask, b"3.13\n", stdin=given)
+        self.assertEqual(rc, 0, err)                                       # it saves: not 124, stopped at its read till the deadline
+        self.assertEqual((self.tmp / "read").read_text(), "3.13\n")
+        self.assertEqual((self.tmp / "piped").read_text(), "from a file\n")
+        self.assertIn("by vms baseline -- sh", (self.vm / "baseline" / "saved").read_text())
+
+    def test_a_command_gets_a_group_of_its_own_when_vms_isnt_in_a_terminals_foreground(self):
+        """In the background of a terminal (ps says another group is the terminal's), as with no terminal at all,
+        COMMAND gets timeout's own group, which the deadline ends whole; it can't read the terminal there."""
+        self.built()
+        ask = f'printf "which version? "; read answer; echo "$answer" > {self.tmp}/read'
+        rc, err = self.on_a_terminal(ask, b"3.13\n", FAKE_PS="4242 4343", COWORKER_VM_COMMAND_WAIT="3")
+        self.assertNotEqual(rc, 0, err)
+        self.assertFalse((self.tmp / "read").exists() and (self.tmp / "read").read_text() == "3.13\n")
+        self.assertIn("by vms create", (self.vm / "baseline" / "saved").read_text())
+        text = (ROOT / "libexec" / "vms").read_text()
+        self.assertIn("ps -o tpgid= -o pgid= -p $$", text)
+        self.assertNotIn("-t 0", text)                                     # not by vms' own input
 
     def test_vms_started_with_no_input_at_all_still_runs_the_command_stops_the_vm_and_saves(self):
         self.built()

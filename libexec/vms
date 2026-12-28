@@ -433,6 +433,13 @@ baseline() {    # a human's call: it changes what every claimant's runs start fr
     lock "$VM" coworker -- baseline_locked "$@"
 }
 
+on_terminal() { # vms has a controlling terminal and is in its foreground: its process group is the one the
+                # terminal reads for (ps: TPGID, -1 with no terminal, against PGID). Not so in the
+                # background of a terminal, under nohup, cron, CI or an agent: then, or if ps can't say,
+                # COMMAND gets a group of its own
+    set -- $(ps -o tpgid= -o pgid= -p $$ 2>/dev/null) || return 1
+    [ -n "${2:-}" ] && [ "$1" = "$2" ]
+}
 end_command() { # for the trap: end COMMAND, if it was started, and what it started (|| : for set -e).
                 # A signal between COMMAND's start and "tpid=$!" finds tpid still empty with COMMAND
                 # running: $! says so (timeout is the only job this script puts in the background)
@@ -496,10 +503,11 @@ baseline_locked() { # baseline_locked COMMAND [ARG...]
     # and the trap ends it before the VM is stopped. COMMAND reads what vms was given to read:
     # - a shell gives a background command /dev/null to read, and in dash a "<&0" doesn't change
     #   that (it is applied after), so vms' input is kept as fd 8 and handed over from there;
-    # - when that input is a terminal, a process group of its own couldn't read it (it would be
-    #   stopped at its first read, till the deadline), so there timeout leaves COMMAND in vms'
-    #   group (--foreground). The deadline then ends COMMAND itself and not what it started, which
-    #   is left to the person at the terminal, whose Ctrl-C reaches the whole group.
+    # - when vms is run from a terminal, in its foreground (on_terminal: whatever vms' own input
+    #   is, COMMAND may open /dev/tty to ask), a process group of its own couldn't read the terminal
+    #   (it would be stopped at its first read, till the deadline), so there timeout leaves COMMAND
+    #   in vms' group (--foreground). The deadline then ends COMMAND itself and not what it started,
+    #   which is left to the person at the terminal, whose Ctrl-C reaches the whole group.
     # What COMMAND started may outlive it: timeout is done when COMMAND is, whatever is left of its
     # group (something that ignored TERM, say). So when COMMAND is over, by any road, what is left of
     # its group is killed (end_group); and COMMAND is never given the VM's lock (fd 9, closed for
@@ -508,7 +516,7 @@ baseline_locked() { # baseline_locked COMMAND [ARG...]
     # still the one from the VM's start, which would stop the VM under it; until timeout has a PID
     # (tpid) there is nothing of COMMAND's to end.
     rc=0; began=$(date +%s)
-    fg=""; [ ! -t 0 ] || fg=--foreground
+    fg=""; ! on_terminal || fg=--foreground
     tpid=""
     trap 'end_command; stop_started; exit 130' INT TERM HUP
     # vms may have been started with no input at all (<&-): duplicating a closed descriptor ends a
