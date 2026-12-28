@@ -218,7 +218,12 @@ save_baseline() { # save_baseline BY: the stopped VM's BASELINE files into basel
         fi
         copy "$H/storage/$f" "$H/baseline.new/$f" || { rm -rf "$H/baseline.new"; return 1; }
     done
-    printf '%s  by %s\n' "$(date -u '+%Y-%m-%d %H:%M UTC')" "$1" > "$H/baseline.new/saved"
+    # each step is checked: under lock()'s "$@" || rc=$? the shell's set -e is off
+    printf '%s  by %s\n' "$(date -u '+%Y-%m-%d %H:%M UTC')" "$1" > "$H/baseline.new/saved" || {
+        echo "vms: $VM: couldn't write $H/baseline.new/saved: the last baseline stays" >&2
+        rm -rf "$H/baseline.new"
+        return 1
+    }
     rm -rf "$H/baseline.old"
     [ ! -d "$H/baseline" ] || mv "$H/baseline" "$H/baseline.old" || return 1
     mv "$H/baseline.new" "$H/baseline" || return 1

@@ -61,12 +61,14 @@ echo "scp $*" >> "$FAKE_LOG"
 """
 # cp --reflink=always --preserve=... FROM TO (or --sparse=always, the full copy): a plain copy, unless
 # the filesystem is to have no reflink (FAKE_NO_REFLINK) or FROM is the file whose copy is to fail
-# part way (FAKE_CP_FAIL, a part of its path)
+# part way (FAKE_CP_FAIL, a part of its path). FAKE_SAVED_BLOCKED: the note "saved" can't be written
+# beside the copy (a folder is in its place)
 CP = """#!/bin/sh
 echo "cp $*" >> "$FAKE_LOG"
 if [ "$1" = --reflink=always ] && [ -n "${FAKE_NO_REFLINK:-}" ]; then
   : > "$4"; echo "cp: failed to clone '$4' from '$3': Operation not supported" >&2; exit 1
 fi
+[ -z "${FAKE_SAVED_BLOCKED:-}" ] || mkdir -p "$(dirname "$4")/saved"
 case $3 in *"${FAKE_CP_FAIL:-//}"*) echo "half of it" > "$4"; echo "cp: error writing '$4': No space left on device" >&2; exit 1 ;; esac
 exec cp "$3" "$4"
 """
@@ -394,6 +396,18 @@ class Recipes(Case):
         self.use()
         self.assertEqual((self.tmp / "seen").read_text(), "with the tools installed\n")
         self.assertEqual(self.vms("baseline", "win10", rc=0, COWORKER_UNATTENDED="1").returncode, 0)
+
+    def test_a_baseline_whose_note_cant_be_written_isnt_saved_and_the_last_one_stays(self):
+        self.built()
+        (self.vm / "storage" / "data.img").write_text("with the tools installed\n")
+        was = (self.vm / "baseline" / "saved").read_text()
+        res = self.vms("baseline", "win10", "--yes", rc=1, FAKE_SAVED_BLOCKED="1")
+        self.assertIn("couldn't write", res.stderr)
+        self.assertNotIn("baseline saved", res.stdout)
+        self.assertEqual(self.disk("baseline"), "a new disk\n")
+        self.assertEqual((self.vm / "baseline" / "saved").read_text(), was)
+        self.assertEqual(sorted(p.name for p in self.vm.iterdir() if p.name.startswith("baseline")), ["baseline"])
+        self.assertNotIn("vms baseline", (self.vm / "history").read_text())
 
     def test_baseline_refuses_a_running_vm_and_one_without_a_recipe(self):
         self.built()
