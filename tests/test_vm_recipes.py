@@ -40,16 +40,30 @@ case $1 in
     for a; do case $a in *:/storage) echo "a new disk" > "${a%:/storage}/data.img"; echo "its variables" > "${a%:/storage}/windows.vars" ;; esac; done ;;
   start) [ -z "${FAKE_NO_START:-}" ] || exit 1; touch "$FAKE_UP" "$FAKE_EXISTS"
     echo $(( $(cat "$FAKE_EXISTS.started" 2>/dev/null || echo 0) + 1 )) > "$FAKE_EXISTS.started" ;;
-  stop) [ -z "${FAKE_NO_STOP:-}" ] || exit 1      # the image's own words (its /run/power.sh and /run/utils.sh), by start number
+  stop) [ -z "${FAKE_NO_STOP:-}" ] || exit 1
+    # What the pinned image logs as it ends, in its own words (gracefulShutdown and finish in its
+    # /run/power.sh, waitForShutdown and forceKillQemu in /run/utils.sh; its wait is 105 s, of which it
+    # counts 100 and sends SIGTERM at 95), each line under the start's number. FAKE_END says how it ends:
+    #   (unset)  the guest shuts down when asked
+    #   forced   it doesn't: the image ends it, and then says "Shutdown completed!" all the same
+    #   killed   the container is killed (docker's kill when a stop times out, the OOM killer, power
+    #            loss): the image logs nothing
+    #   crashed  QEMU ends by itself, with no stop asked
     if [ -f "$FAKE_UP" ]; then
       n=$(cat "$FAKE_EXISTS.started" 2>/dev/null || echo 0)
-      echo "$n ❯ Received SIGTERM, sending ACPI shutdown signal..." >> "$FAKE_EXISTS.log"
-      if [ -n "${FAKE_FORCED_STOP:-}" ]; then        # the guest didn't shut down in the image's wait
-        echo "$n ❯ Windows is still running, sending SIGTERM... (110/110)" >> "$FAKE_EXISTS.log"
-        echo "$n ❯ ERROR: Forcefully terminating Windows, reason: SIGTERM..." >> "$FAKE_EXISTS.log"
-      else
-        echo "$n ❯ Shutdown completed!" >> "$FAKE_EXISTS.log"
-      fi
+      say() { echo "$n $1" >> "$FAKE_EXISTS.log"; }
+      case ${FAKE_END:-} in
+        killed) ;;
+        crashed) say "❯ ERROR: QEMU exited unexpectedly!" ;;
+        *) say ""; say "❯ Received SIGTERM signal, sending ACPI shutdown signal..."
+           say "❯ Waiting for Windows to shut down... (1/100)"
+           if [ "${FAKE_END:-}" = forced ]; then
+             say "❯ Waiting for Windows to shut down... (94/100)"
+             say "❯ Windows is still running, sending SIGTERM... (95/100)"
+             say "❯ ERROR: Forcefully terminating Windows, reason: SIGTERM..."
+           fi
+           say ""; say "❯ Shutdown completed!" ;;
+      esac
     fi
     rm -f "$FAKE_UP" ;;
   rm) rm -f "$FAKE_EXISTS" "$FAKE_EXISTS.log" "$FAKE_EXISTS.started" "$FAKE_EXISTS.image" ;;
@@ -861,7 +875,7 @@ class Recipes(Case):
 
     def test_a_guest_the_image_had_to_end_by_force_is_not_saved_as_the_baseline(self):
         Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
-        res = self.vms("create", "win10", "--yes", rc=1, FAKE_FORCED_STOP="1")    # the guest didn't shut down in time
+        res = self.vms("create", "win10", "--yes", rc=1, FAKE_END="forced")    # the guest didn't shut down in time
         self.assertIn("the guest didn't shut down by itself when coworker-win10 was last stopped", res.stderr)
         self.assertIn("Forcefully terminating Windows", res.stderr)
         self.assertIn("win10 is built, with no baseline", res.stderr)
@@ -874,13 +888,49 @@ class Recipes(Case):
         self.assertIn("docker logs --since T2 coworker-win10", self.log())
         (self.vm / "updated").write_text("2026-01-01 10.0.19045.6456\n")
         Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
-        res = self.vms("update", "win10", rc=1, FAKE_FORCED_STOP="1", FAKE_DISK=str(self.vm / "storage" / "data.img"))
+        res = self.vms("update", "win10", rc=1, FAKE_END="forced", FAKE_DISK=str(self.vm / "storage" / "data.img"))
         self.assertIn("is still running, sending SIGTERM", res.stderr + self.stub_log())
         self.assertIn("the guest didn't shut down by itself", res.stderr)
         self.assertIn("the next run restores the one from before this update", res.stderr)
         self.assertEqual(self.disk("baseline"), "a new disk\nleft by a run\n")
         self.assertEqual((self.vm / "updated").read_text(), "2026-01-01 10.0.19045.6456\n")
         self.assertIn("by vms baseline", (self.vm / "baseline" / "saved").read_text())
+
+    def test_the_stand_ins_ends_are_worded_as_the_pinned_images(self):
+        self.built()
+        clean = self.stub_log()
+        self.assertIn("1 ❯ Received SIGTERM signal, sending ACPI shutdown signal...\n", clean)
+        self.assertTrue(clean.endswith("1 ❯ Shutdown completed!\n"))
+        self.assertNotIn("still running", clean)
+        self.use(FAKE_END="forced")
+        forced = self.stub_log()[len(clean):]
+        for line in ("2 ❯ Received SIGTERM signal, sending ACPI shutdown signal...", "2 ❯ Windows is still running, sending SIGTERM... (95/100)",
+                     "2 ❯ ERROR: Forcefully terminating Windows, reason: SIGTERM...", "2 ❯ Shutdown completed!"):
+            self.assertIn(line + "\n", forced)
+        self.assertLess(forced.index("Forcefully terminating"), forced.index("Shutdown completed!"))   # said after a forced end too
+        self.assertIn("the guest didn't shut down by itself", self.vms("baseline", "win10", "--yes", rc=1).stderr)
+        self.use(FAKE_END="killed")
+        self.assertEqual(self.stub_log()[len(clean) + len(forced):], "")    # a kill leaves no line at all
+        self.use(FAKE_END="crashed")
+        self.assertTrue(self.stub_log().endswith("4 ❯ ERROR: QEMU exited unexpectedly!\n"))
+
+    # The High of the third read, which waits on the owner: a save looks only for the image's words
+    # for a forced end, so an end the image never logged as one passes for clean. These two are
+    # expected to fail until a save asks for proof of a clean end; then the marks go.
+
+    @unittest.expectedFailure
+    def test_a_killed_container_is_not_saved_as_the_baseline_the_third_reads_high(self):
+        self.built()
+        self.use(FAKE_END="killed")                                        # docker's kill, the OOM killer, power loss
+        res = self.vms("baseline", "win10", "--yes", rc=1)
+        self.assertEqual(self.disk("baseline"), "a new disk\n", res.stdout)
+
+    @unittest.expectedFailure
+    def test_a_guest_whose_qemu_ended_by_itself_is_not_saved_as_the_baseline_the_third_reads_high(self):
+        self.built()
+        self.use(FAKE_END="crashed")
+        res = self.vms("baseline", "win10", "--yes", rc=1)
+        self.assertEqual(self.disk("baseline"), "a new disk\n", res.stdout)
 
     def test_either_of_the_images_two_lines_refuses_the_save(self):
         self.built()
