@@ -714,11 +714,23 @@ class Recipes(Case):
         self.assertEqual((self.tmp / "read").read_text(), "3.13\n")
         self.assertIn("by vms baseline -- sh", (self.vm / "baseline" / "saved").read_text())
 
+    def test_vms_started_with_no_input_at_all_still_runs_the_command_stops_the_vm_and_saves(self):
+        self.built()
+        command = f'cat > {self.tmp}/read; echo "the tools" >> "$VM_HOME/storage/data.img"'
+        res = subprocess.run(["sh", "-c", 'exec sh "$0" baseline win10 --yes -- sh -c "$1" <&-', VMS, command],
+                             capture_output=True, text=True, timeout=60, env=self.env)
+        self.assertFalse(Path(self.env["FAKE_UP"]).exists(), res.stderr)   # never left running with no one to stop it
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("Bad file descriptor", res.stderr)
+        self.assertEqual((self.tmp / "read").read_text(), "")              # COMMAND read an input with nothing in it
+        self.assertEqual(self.disk("baseline"), "a new disk\nthe tools\n")
+        self.assertEqual((self.home / "vms" / "win10.lock").read_text(), "")
+
     def test_the_commands_input_is_handed_over_in_a_way_every_sh_keeps(self):
         """dash gives a background command /dev/null whatever "<&0" says (the tests' sh may be bash, which
         doesn't): vms keeps its input as another descriptor and hands that over."""
         text = (ROOT / "libexec" / "vms").read_text()
-        self.assertIn('exec 8<&0\n    timeout $fg -k 30 "$wait" "$@" <&8 8<&- 9>&- &', text)
+        self.assertIn('exec 8<&0; else exec 8</dev/null; fi\n    timeout $fg -k 30 "$wait" "$@" <&8 8<&- 9>&- &', text)
         self.assertNotIn("<&0 &", text)
 
     def test_the_commands_trap_is_set_before_the_command_is_started(self):

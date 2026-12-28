@@ -511,7 +511,11 @@ baseline_locked() { # baseline_locked COMMAND [ARG...]
     fg=""; [ ! -t 0 ] || fg=--foreground
     tpid=""
     trap 'end_command; stop_started; exit 130' INT TERM HUP
-    exec 8<&0
+    # vms may have been started with no input at all (<&-): duplicating a closed descriptor ends a
+    # shell on the spot, here with the VM running and nothing to stop it. It is tried in a subshell
+    # first (onto 8: a shell takes "<&0" onto 0 itself for done without looking), and COMMAND then
+    # gets /dev/null, an input with nothing in it.
+    if ( exec 8<&0 ) 2>/dev/null; then exec 8<&0; else exec 8</dev/null; fi
     timeout $fg -k 30 "$wait" "$@" <&8 8<&- 9>&- &
     tpid=$!
     exec 8<&-
