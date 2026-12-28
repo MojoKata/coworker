@@ -888,6 +888,28 @@ class Recipes(Case):
         self.use(FAKE_NO_REFLINK="1", COWORKER_VM_FULL_COPY="1")
         self.assertEqual((self.tmp / "seen").read_text(), "with the tools installed\n")
 
+    def test_update_without_reflink_saves_nothing_or_goes_by_the_baseline_it_has(self):
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        self.vms("create", "win10", "--yes", rc=1, FAKE_NO_REFLINK="1")    # built, with no baseline
+        Path(self.env["FAKE_LOG"]).write_text("")
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        out = self.vms("update", "win10", rc=0, FAKE_NO_REFLINK="1").stdout   # no baseline: its work, exit 0, nothing copied
+        self.assertIn("up to date, build", out)
+        self.assertIn("vms update doesn't make the first one", out)
+        self.assertNotIn("cp --", self.log())
+        self.vms("baseline", "win10", "--yes", rc=0, FAKE_NO_REFLINK="1", COWORKER_VM_FULL_COPY="1")   # one saved in full
+        Path(self.env["FAKE_LOG"]).write_text("")
+        (self.vm / "updated").write_text("2026-01-01 10.0.19045.6456\n")
+        res = self.vms("update", "win10", rc=69, FAKE_NO_REFLINK="1")      # is restored in full, or the update isn't begun
+        self.assertIn("COWORKER_VM_FULL_COPY=1", res.stderr)
+        for word in ("docker start", "schtasks", "--sparse"):
+            self.assertNotIn(word, self.log())
+        self.assertEqual((self.vm / "updated").read_text(), "2026-01-01 10.0.19045.6456\n")
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        self.vms("update", "win10", rc=0, FAKE_NO_REFLINK="1", COWORKER_VM_FULL_COPY="1", FAKE_DISK=str(self.vm / "storage" / "data.img"))
+        self.assertEqual(self.disk("baseline"), "a new disk\nupdated\n")
+        self.assertIn("by vms update", (self.vm / "baseline" / "saved").read_text())
+
     def test_create_without_reflink_builds_the_vm_and_says_it_has_no_baseline(self):
         Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
         res = self.vms("create", "win10", "--yes", rc=1, FAKE_NO_REFLINK="1")
