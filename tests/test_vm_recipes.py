@@ -721,12 +721,13 @@ class Recipes(Case):
         res = self.vms("baseline", "win10", "--yes", "--", "sh", "-c", "exit 124", rc=124)
         self.assertIn("sh exited 124: nothing is saved", res.stderr)
         self.assertNotIn("hadn't finished", res.stderr)
-        for bad in ("soon", "0", "1.5", "-3"):
+        for bad in ("soon", "0", "00", "000", "1.5", "-3", " 5", "5s"):   # 00 is 0, which to timeout is no deadline at all
             Path(self.env["FAKE_LOG"]).write_text("")
             res = self.vms("baseline", "win10", "--yes", *self.tools(), rc=2, COWORKER_VM_COMMAND_WAIT=bad)
             self.assertIn("COWORKER_VM_COMMAND_WAIT is the seconds COMMAND may take", res.stderr)
             self.assertEqual(self.log(), "")
         self.assertFalse((self.tmp / "found").exists())
+        self.vms("baseline", "win10", "--yes", *self.tools(), rc=0, COWORKER_VM_COMMAND_WAIT="0060")   # 60, written with zeros
 
     def test_baseline_with_a_command_whose_stop_isnt_proven_clean_saves_nothing(self):
         self.built()
