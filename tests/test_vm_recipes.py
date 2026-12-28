@@ -21,19 +21,22 @@ VMS = str(ROOT / "libexec" / "vms")
 DOCKER = """#!/bin/sh
 echo "docker $*" >> "$FAKE_LOG"
 case $1 in
-  inspect)                                        # vms' format: the state, the restart policy, when it was last started
+  inspect)                                        # vms' format: the state, the restart policy, when it was last started,
+                                                  # and its image: the ID, and the reference docker run was given
     n=$(( $(cat "$FAKE_LOG.inspects" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAKE_LOG.inspects"
     [ "$n" != "${FAKE_UP_AT_INSPECT:-}" ] || touch "$FAKE_UP"       # something outside vms starts the container
     [ -z "${FAKE_INSPECT_FAILS:-}" ] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
     if [ -f "$FAKE_UP" ]; then s=running
     elif [ -f "$FAKE_EXISTS" ]; then s=exited
     else echo "Error: No such object" >&2; exit 1; fi
-    echo "${FAKE_STATUS:-$s}|${FAKE_POLICY-no}|T$(cat "$FAKE_EXISTS.started" 2>/dev/null || echo 0)" ;;
+    ref=${FAKE_IMAGE_REF:-$(cat "$FAKE_EXISTS.image" 2>/dev/null)}
+    echo "${FAKE_STATUS:-$s}|${FAKE_POLICY-no}|T$(cat "$FAKE_EXISTS.started" 2>/dev/null || echo 0)|${FAKE_IMAGE_ID:-${ref#*@}}|$ref" ;;
   logs)                                           # logs --since T<n> NAME: the lines written since start number n
     [ -z "${FAKE_NO_LOGS:-}" ] || { echo "Error response from daemon: configured logging driver does not support reading" >&2; exit 1; }
     since=0; [ "$2" != --since ] || since=${3#T}
     while read -r n line; do [ "$n" -lt "$since" ] || echo "$line"; done < "$FAKE_EXISTS.log" 2>/dev/null ;;
-  run) touch "$FAKE_UP" "$FAKE_EXISTS"; : > "$FAKE_EXISTS.log"; echo 1 > "$FAKE_EXISTS.started"   # a new container installs a disk into what's mounted as /storage
+  run) touch "$FAKE_UP" "$FAKE_EXISTS"; : > "$FAKE_EXISTS.log"; echo 1 > "$FAKE_EXISTS.started"
+    for a; do :; done; echo "$a" > "$FAKE_EXISTS.image"            # a new container installs a disk into what's mounted as /storage
     for a; do case $a in *:/storage) echo "a new disk" > "${a%:/storage}/data.img"; echo "its variables" > "${a%:/storage}/windows.vars" ;; esac; done ;;
   start) [ -z "${FAKE_NO_START:-}" ] || exit 1; touch "$FAKE_UP" "$FAKE_EXISTS"
     echo $(( $(cat "$FAKE_EXISTS.started" 2>/dev/null || echo 0) + 1 )) > "$FAKE_EXISTS.started" ;;
@@ -49,7 +52,7 @@ case $1 in
       fi
     fi
     rm -f "$FAKE_UP" ;;
-  rm) rm -f "$FAKE_EXISTS" "$FAKE_EXISTS.log" "$FAKE_EXISTS.started" ;;
+  rm) rm -f "$FAKE_EXISTS" "$FAKE_EXISTS.log" "$FAKE_EXISTS.started" "$FAKE_EXISTS.image" ;;
 esac
 """
 # ssh ... COMMAND: answers while FAKE_UP exists, as the Windows guest would
@@ -931,6 +934,42 @@ class Recipes(Case):
         Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
         res = self.vms("create", "win10", "--yes", rc=1)
         self.assertIn("win10 is built, with no baseline", res.stderr)
+        self.assertFalse((self.vm / "baseline").exists())
+
+    PIN = "sha256:16fd7c39a3e48bb946d29c59dc6015942e5b900a1fa5d7e5552053bfc48ee2ea"
+
+    def test_the_forced_ends_words_are_trusted_only_of_a_container_that_runs_their_image(self):
+        self.built()
+        (self.vm / "storage" / "data.img").write_text("with the tools installed\n")
+        other = "sha256:" + "ab" * 32
+        for env in ({"FAKE_IMAGE_ID": other, "FAKE_IMAGE_REF": "dockurr/windows:latest"},         # made by hand, from a tag
+                    {"FAKE_IMAGE_ID": other, "FAKE_IMAGE_REF": f"dockurr/windows@{other}"},       # made before the pin moved
+                    {"FAKE_IMAGE_ID": other, "FAKE_IMAGE_REF": f"dockurr/windows@{self.PIN}extra"}):
+            Path(self.env["FAKE_LOG"]).write_text("")
+            res = self.vms("baseline", "win10", "--yes", rc=1, **env)
+            self.assertIn(f"coworker-win10 runs the image {env['FAKE_IMAGE_REF']} ({other})", res.stderr)
+            self.assertIn(f"were read from {self.PIN}", res.stderr)
+            self.assertNotIn("docker logs", self.log())
+            self.assertNotIn("cp --reflink", self.log())
+        self.assertEqual(self.disk("baseline"), "a new disk\n")
+        for env in ({"FAKE_IMAGE_ID": other, "FAKE_IMAGE_REF": f"dockurr/windows@{self.PIN}"},    # pinned: an ID of its own (docker's classic store)
+                    {"FAKE_IMAGE_ID": self.PIN, "FAKE_IMAGE_REF": "dockurr/windows:latest"}):     # a tag that is that image (the containerd store)
+            self.vms("baseline", "win10", "--yes", rc=0, **env)
+
+    def test_a_recipe_whose_pin_moved_past_its_words_saves_none(self):
+        recipe = self.home / "recipes" / "win10" / "recipe.env"
+        moved = "sha256:" + "cd" * 32
+        text = recipe.read_text()
+        recipe.write_text(text.replace(f"IMAGE=dockurr/windows@{self.PIN}", f"IMAGE=dockurr/windows@{moved}"))
+        self.assertIn(moved, recipe.read_text())
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        res = self.vms("create", "win10", "--yes", rc=1)                   # the new image's words haven't been read
+        self.assertIn(f"runs the image dockurr/windows@{moved}", res.stderr)
+        self.assertIn("win10 is built, with no baseline", res.stderr)
+        recipe.write_text("".join(line for line in text.splitlines(True) if not line.startswith("SHUTDOWN_READ_FROM=")))
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        res = self.vms("create", "win10", "--yes", rc=1)                   # nor does a recipe that doesn't say whose they are
+        self.assertIn("were read from no image it names (SHUTDOWN_READ_FROM)", res.stderr)
         self.assertFalse((self.vm / "baseline").exists())
 
     def test_the_forced_ends_words_were_read_from_the_image_the_recipe_pins(self):
