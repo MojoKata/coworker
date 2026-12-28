@@ -295,18 +295,13 @@ no_restart_policy() { # 69 unless docker leaves the stopped container stopped: w
 # variables), and "saved", written last, which says when and by what. Saved from a stopped VM by
 # create, update and baseline; copied back by run before it starts a stopped VM. All under the lock.
 
-copy() {        # copy FROM TO: a reflink copy; without reflink a refusal, or with COWORKER_VM_FULL_COPY=1 a full copy
+copy() {        # copy FROM TO: a reflink copy, or a refusal. There is no full copy: a baseline is meant to
+                # cost nothing to save and to restore, and where it can't it fails rather than copy the
+                # whole disk at every run
     err=$("${COWORKER_CP:-cp}" --reflink=always --preserve=mode,timestamps "$1" "$2" 2>&1) && return 0
     rm -f "$2"
-    if [ "${COWORKER_VM_FULL_COPY:-}" = 1 ]; then
-        echo "$VM: no reflink copy of ${1##*/} here: copying it in full (COWORKER_VM_FULL_COPY=1)"
-        "${COWORKER_CP:-cp}" --sparse=always --preserve=mode,timestamps "$1" "$2" && return 0
-        rm -f "$2"
-        echo "vms: $VM: couldn't copy $1" >&2
-        return 1
-    fi
     echo "vms: $VM: couldn't copy $1 by reflink${err:+: $err}" >&2
-    echo "vms: a baseline is a reflink copy (cp --reflink=always: XFS made with reflink=1, Btrfs), instant and costing only the blocks that change later. Where the filesystem has none, COWORKER_VM_FULL_COPY=1 says to copy the whole disk each time instead" >&2
+    echo "vms: a baseline is a reflink copy (cp --reflink=always), instant and costing only the blocks that change later: it takes a filesystem with reflinks under $DIR (XFS made with reflink=1, Btrfs), and there is no copying in full instead" >&2
     return 1
 }
 

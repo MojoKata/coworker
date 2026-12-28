@@ -99,7 +99,7 @@ echo "[127.0.0.1]:2222 ssh-rsa AAAAnotnamedbytheguest"
 SCP = """#!/bin/sh
 echo "scp $*" >> "$FAKE_LOG"
 """
-# cp --reflink=always --preserve=... FROM TO (or --sparse=always, the full copy): a plain copy, unless
+# cp --reflink=always --preserve=... FROM TO: a plain copy, unless
 # the filesystem is to have no reflink (FAKE_NO_REFLINK) or FROM is the file whose copy is to fail
 # part way (FAKE_CP_FAIL, a part of its path). FAKE_SAVED_BLOCKED: the note "saved" can't be written
 # beside the copy (a folder is in its place)
@@ -838,8 +838,8 @@ class Recipes(Case):
         self.assertEqual(sorted(p.name for p in self.vm.iterdir() if p.name.startswith("baseline")), ["baseline"])
 
     def test_the_real_cp_keeps_a_sparse_disk_sparse_and_its_mode(self):
-        """The machine's own cp, by reflink where the tests' folder has it and in full where not: the disk's
-        holes, size, mode and time come through a save and a restore."""
+        """The machine's own cp, where the tests' folder has reflinks: the disk's holes, size, mode and time
+        come through a save and a restore."""
         self.built()
         disk = self.vm / "storage" / "data.img"
         size = 16 * 1024 * 1024
@@ -852,7 +852,7 @@ class Recipes(Case):
             self.skipTest("the tests' folder keeps no holes in a file")
         env = {k: v for k, v in self.env.items() if k != "COWORKER_CP"}
         if subprocess.run(["cp", "--reflink=always", str(self.vm / "vm.env"), str(self.tmp / "probe")], capture_output=True).returncode:
-            env["COWORKER_VM_FULL_COPY"] = "1"
+            self.skipTest("the tests' folder has no reflinks")
 
         def check(copy):
             st = copy.stat()
@@ -1195,33 +1195,28 @@ class Recipes(Case):
     def stub_log(self):
         return Path(self.env["FAKE_EXISTS"] + ".log").read_text()
 
-    def test_without_reflink_a_baseline_is_refused_not_copied_in_full(self):
+    def test_without_reflink_a_baseline_is_refused_and_there_is_no_full_copy(self):
         self.built()
         (self.vm / "storage" / "data.img").write_text("with the tools installed\n")
-        res = self.vms("baseline", "win10", "--yes", rc=1, FAKE_NO_REFLINK="1")
-        self.assertIn("couldn't copy", res.stderr)
-        self.assertIn("Operation not supported", res.stderr)
-        self.assertIn("COWORKER_VM_FULL_COPY=1 says to copy the whole disk", res.stderr)
-        self.assertEqual(self.disk("baseline"), "a new disk\n")              # the last one stays whole
-        self.assertFalse((self.vm / "baseline.new").exists())
-        self.assertNotIn("--sparse", self.log())
-        res = self.use(rc=69, FAKE_NO_REFLINK="1")                         # nor is one restored in full unasked
-        self.assertIn("COWORKER_VM_FULL_COPY=1", res.stderr)
-        self.assertNotIn("docker start", self.log())
-        self.assertEqual(sorted(p.name for p in (self.vm / "storage").iterdir()), ["data.img", "vmctl.py", "windows.vars"])
+        for env in ({}, {"COWORKER_VM_FULL_COPY": "1"}):                   # the setting it once had asks for nothing now
+            Path(self.env["FAKE_LOG"]).write_text("")
+            res = self.vms("baseline", "win10", "--yes", rc=1, FAKE_NO_REFLINK="1", **env)
+            self.assertIn("couldn't copy", res.stderr)
+            self.assertIn("Operation not supported", res.stderr)
+            self.assertIn("there is no copying in full instead", res.stderr)
+            self.assertNotIn("FULL_COPY", res.stderr)
+            self.assertEqual(self.disk("baseline"), "a new disk\n")          # the last one stays whole
+            self.assertFalse((self.vm / "baseline.new").exists())
+            res = self.use(rc=69, FAKE_NO_REFLINK="1", **env)              # nor is one restored
+            self.assertIn("there is no copying in full instead", res.stderr)
+            self.assertNotIn("docker start", self.log())
+            self.assertEqual(self.log().count("cp "), self.log().count("cp --reflink=always"))   # no other kind of copy is tried
+            self.assertEqual(sorted(p.name for p in (self.vm / "storage").iterdir()), ["data.img", "vmctl.py", "windows.vars"])
+            self.assertTrue((self.vm / "restoring").exists())             # the refused restore's mark: the next start restores
+            (self.vm / "restoring").unlink()
+        self.assertNotIn("FULL_COPY", (ROOT / "libexec" / "vms").read_text() + (ROOT / "README.md").read_text())
 
-    def test_without_reflink_a_full_copy_is_the_owners_to_ask_for(self):
-        self.built()
-        (self.vm / "storage" / "data.img").write_text("with the tools installed\n")
-        out = self.vms("baseline", "win10", "--yes", rc=0, FAKE_NO_REFLINK="1", COWORKER_VM_FULL_COPY="1").stdout
-        self.assertIn("copying it in full (COWORKER_VM_FULL_COPY=1)", out)
-        self.assertIn(f"cp --sparse=always --preserve=mode,timestamps {self.vm}/storage/data.img", self.log())
-        self.assertEqual(self.disk("baseline"), "with the tools installed\n")
-        self.use(FAKE_NO_REFLINK="1", COWORKER_VM_FULL_COPY="1")
-        self.use(FAKE_NO_REFLINK="1", COWORKER_VM_FULL_COPY="1")
-        self.assertEqual((self.tmp / "seen").read_text(), "with the tools installed\n")
-
-    def test_update_without_reflink_saves_nothing_or_goes_by_the_baseline_it_has(self):
+    def test_update_without_reflink_saves_nothing_or_isnt_begun(self):
         Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
         self.vms("create", "win10", "--yes", rc=1, FAKE_NO_REFLINK="1")    # built, with no baseline
         Path(self.env["FAKE_LOG"]).write_text("")
@@ -1230,18 +1225,14 @@ class Recipes(Case):
         self.assertIn("up to date, build", out)
         self.assertIn("vms update doesn't make the first one", out)
         self.assertNotIn("cp --", self.log())
-        self.vms("baseline", "win10", "--yes", rc=0, FAKE_NO_REFLINK="1", COWORKER_VM_FULL_COPY="1")   # one saved in full
+        self.vms("baseline", "win10", "--yes", rc=0)                       # a VM that has one, on a filesystem that lost its reflinks
         Path(self.env["FAKE_LOG"]).write_text("")
         (self.vm / "updated").write_text("2026-01-01 10.0.19045.6456\n")
-        res = self.vms("update", "win10", rc=69, FAKE_NO_REFLINK="1")      # is restored in full, or the update isn't begun
-        self.assertIn("COWORKER_VM_FULL_COPY=1", res.stderr)
-        for word in ("docker start", "schtasks", "--sparse"):
+        res = self.vms("update", "win10", rc=69, FAKE_NO_REFLINK="1")      # the restore is refused, and the update isn't begun
+        self.assertIn("there is no copying in full instead", res.stderr)
+        for word in ("docker start", "schtasks"):
             self.assertNotIn(word, self.log())
         self.assertEqual((self.vm / "updated").read_text(), "2026-01-01 10.0.19045.6456\n")
-        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
-        self.vms("update", "win10", rc=0, FAKE_NO_REFLINK="1", COWORKER_VM_FULL_COPY="1", FAKE_DISK=str(self.vm / "storage" / "data.img"))
-        self.assertEqual(self.disk("baseline"), "a new disk\nupdated\n")
-        self.assertIn("by vms update", (self.vm / "baseline" / "saved").read_text())
 
     def test_create_without_reflink_builds_the_vm_and_says_it_has_no_baseline(self):
         Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
@@ -1270,10 +1261,10 @@ class Recipes(Case):
             self.assertIn("with the tools installed", res.stdout)
         else:
             self.assertEqual(res.returncode, 1, res.stdout)
-            self.assertIn("COWORKER_VM_FULL_COPY=1", res.stderr)
-            res = subprocess.run(run, capture_output=True, text=True, timeout=60, env={**env, "COWORKER_VM_FULL_COPY": "1"})
-            self.assertEqual(res.returncode, 0, res.stderr)                # the full copy, with the real cp
-            self.assertIn("a new disk", res.stdout)
+            self.assertIn("there is no copying in full instead", res.stderr)
+            res = subprocess.run(run, capture_output=True, text=True, timeout=60, env=env)
+            self.assertEqual(res.returncode, 69, res.stdout)               # nor a restore: the VM isn't started
+            self.assertIn("its baseline couldn't be restored", res.stderr)
 
 
 if __name__ == "__main__":

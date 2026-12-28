@@ -413,15 +413,13 @@ that the VM's recipe names (`BASELINE` in `recipe.env`; for `win10`, `data.img`,
 - **A copy is a reflink** (`cp --reflink=always`): instant, and it costs only the blocks that change
   afterwards, so a 64 GB disk's baseline takes no time and, at first, no space. It needs a
   filesystem that has reflinks under `$COWORKER_HOME/vms` (XFS made with `reflink=1`, Btrfs; `xfs_info`
-  says). Where there are none, saving and restoring are refused, with the reason, rather than
-  20 GB copied unasked at every run. `create` builds the VM and then exits 1, saying it has no
-  baseline; `vms baseline` exits 1. A VM with no baseline is started as it was left, as before
+  says). Where there are none, saving and restoring are refused, with the reason, and there is no
+  copying in full instead: a baseline is meant to be cheap, so it fails where it can't be rather
+  than copy 20 GB at every run. There `create` builds the VM and then exits 1, saying it has no
+  baseline, and `vms baseline` exits 1; a VM with no baseline is started as it was left, as before
   protocol 5.0 (each run says so), and `update` updates it as it finds it, saves nothing and exits
-  0. The machine's owner can ask for full copies instead by setting `COWORKER_VM_FULL_COPY=1` for
-  the saves, the updates and the runs (in the environment the projects' scripts run in): each
-  save and each start through `vms` then copies the whole disk. A baseline saved that way is
-  restored that way: without the setting, a run or an update of that VM is refused (exit 69)
-  before the VM is started, and before any of an update's work.
+  0. A VM that has a baseline and is moved to such a filesystem isn't started by `vms` at all (exit
+  69 at the restore) until its `baseline/` is removed.
 - **What it costs:** the blocks a run changes, until the next restore gives them back; and after
   `update` or `baseline`, whatever changed since the last baseline.
 
