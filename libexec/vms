@@ -160,8 +160,9 @@ run_locked() {  # under the lock: if the VM is down, restore its baseline and st
                 # in use, and whoever left it running (--keep-vm, for runs back to back) meant its state
     eval "$(env_of "$VM")"
     export VM_HOME VM_OS VM_CONTAINER VM_SSH_HOST VM_SSH_PORT VM_SSH_USER VM_SSH_KEY VM_KNOWN_HOSTS
-    STARTED=0
-    if [ -n "$VM_CONTAINER" ] && running; then
+    STARTED=0; STATE=""
+    if [ -n "$VM_CONTAINER" ]; then vm_state || return $?; fi
+    if [ "$STATE" = running ]; then
         [ ! -f "$VM_HOME/baseline/saved" ] || echo "$VM is already running (left so by --keep-vm, or started by hand): not restored to its baseline, this run starts on the state it is in"
     elif [ -n "$VM_CONTAINER" ]; then
         restore_baseline || return $?
@@ -177,8 +178,29 @@ run_locked() {  # under the lock: if the VM is down, restore its baseline and st
     return "$rc"
 }
 
-running() {     # the VM's container is running
-    [ "$(docker inspect -f '{{.State.Running}}' "$VM_CONTAINER" 2>/dev/null)" = true ]
+vm_state() {    # what docker says of the VM's container: STATE (running or stopped), POLICY (its restart
+                # policy) and EXITCODE (its last exit's). 69, with the reason, when docker doesn't say or
+                # it is neither (restarting, paused, removing, dead): nothing is started, stopped, saved
+                # or restored on a guess, which a failed inspect read as "stopped" was
+    STATE=""; POLICY=""; EXITCODE=""
+    s=$(docker inspect -f '{{.State.Status}}|{{.HostConfig.RestartPolicy.Name}}|{{.State.ExitCode}}' "$VM_CONTAINER" 2>&1) || {
+        echo "vms: $VM: docker doesn't say what state $VM_CONTAINER is in${s:+ ($s)}" >&2
+        return 69
+    }
+    POLICY=${s#*|}; EXITCODE=${POLICY#*|}; POLICY=${POLICY%%|*}
+    case ${s%%|*} in
+        running) STATE=running ;;
+        exited|created) STATE=stopped ;;
+        *) echo "vms: $VM: $VM_CONTAINER is neither running nor stopped (docker says: ${s%%|*})" >&2; return 69 ;;
+    esac
+}
+no_restart_policy() { # 69 unless docker leaves the stopped container stopped: with a restart policy it may
+                      # start it (when it exits, or the daemon starts) while its disk is being copied
+    case $POLICY in
+        ''|no) ;;
+        *) echo "vms: $VM: $VM_CONTAINER has the restart policy '$POLICY', so docker may start it while its disk is copied: its baseline is neither saved nor restored (docker update --restart=no $VM_CONTAINER)" >&2
+           return 69 ;;
+    esac
 }
 
 # -- a VM's baseline (README.md, "A VM's baseline") -------------------------------------------------
@@ -204,9 +226,13 @@ copy() {        # copy FROM TO: a reflink copy; without reflink a refusal, or wi
 save_baseline() { # save_baseline BY: the stopped VM's BASELINE files into baseline/, replacing the last whole
     H="$DIR/$VM"
     [ -n "${BASELINE:-}" ] || { echo "vms: $VM: no recipe says what its baseline holds (BASELINE in $RECIPES/$VM/recipe.env)" >&2; return 1; }
-    if [ -n "${VM_CONTAINER:-}" ] && running; then
-        echo "vms: $VM is running: its baseline is saved from a stopped VM (docker stop -t 120 $VM_CONTAINER, once whoever left it running is done)" >&2
-        return 1
+    if [ -n "${VM_CONTAINER:-}" ]; then
+        vm_state || return $?
+        if [ "$STATE" = running ]; then
+            echo "vms: $VM is running: its baseline is saved from a stopped VM (docker stop -t 120 $VM_CONTAINER, once whoever left it running is done)" >&2
+            return 1
+        fi
+        no_restart_policy || return $?
     fi
     rm -rf "$H/baseline.new"
     mkdir "$H/baseline.new" || return 1
@@ -248,6 +274,7 @@ restore_baseline() { # before a stopped VM is started: storage/'s files as basel
         fi
         echo "$VM: the last restore didn't finish: restoring it, --keep-state or not"
     fi
+    no_restart_policy || return $?
     : > "$VM_HOME/restoring" || return 69              # stays until every file is back: the next start restores again
     for f in "$B"/*; do
         n=${f##*/}
@@ -398,7 +425,11 @@ END
     printf '%s  built from the recipe of coworker %s\n' "$(date -u '+%Y-%m-%d %H:%M UTC')" "$(cat "$HOMEDIR/VERSION" 2>/dev/null || echo '?')" >> history
     echo "$VM: built; stopping it (vms run starts it when a project needs it)"
     docker stop -t 120 "$C" >/dev/null
-    save_baseline "vms create" || { echo "vms: $VM is built, with no baseline: runs start it as it was left until one is saved (vms baseline $VM)" >&2; return 1; }
+    save_baseline "vms create" || {
+        saved=$?
+        echo "vms: $VM is built, with no baseline: runs start it as it was left until one is saved (vms baseline $VM)" >&2
+        return "$saved"
+    }
 }
 
 host_keys() {   # known_hosts: the keys the guest says it has, as they answer on the port
@@ -545,17 +576,18 @@ update_locked() {
     [ -f "$RECIPES/$VM/recipe.env" ] && . "$RECIPES/$VM/recipe.env"
     eval "$(env_of "$VM")"
     export VM_HOME VM_OS VM_CONTAINER VM_SSH_HOST VM_SSH_PORT VM_SSH_USER VM_SSH_KEY VM_KNOWN_HOSTS
-    STARTED=0; KEEP=0; KEEPSTATE=0; P=coworker
+    STARTED=0; KEEP=0; KEEPSTATE=0; P=coworker; STATE=""
+    if [ -n "$VM_CONTAINER" ]; then vm_state || return $?; fi
     if [ -n "$VM_CONTAINER" ] && [ -n "${BASELINE:-}" ]; then
         # the update is made on the baseline and saved as the next one, so nothing a run left behind
         # is saved with it: both take a stopped VM
-        if running; then
+        if [ "$STATE" = running ]; then
             echo "vms: $VM is running: vms update starts from its baseline and saves the next one, and both take a stopped VM (docker stop -t 120 $VM_CONTAINER, once whoever left it running is done)" >&2
             return 1
         fi
         restore_baseline || return $?
     fi
-    if [ -n "$VM_CONTAINER" ] && ! running; then
+    if [ "$STATE" = stopped ]; then
         echo "starting $VM ($VM_CONTAINER)"
         docker start "$VM_CONTAINER" >/dev/null || { echo "vms: couldn't start $VM_CONTAINER" >&2; return 69; }
         STARTED=1
@@ -568,14 +600,16 @@ update_locked() {
     stop_started
     [ "$rc" = 0 ] || return "$rc"
     [ -n "$VM_CONTAINER" ] && [ -n "${BASELINE:-}" ] || return 0
-    if ! save_baseline "vms update"; then
+    saved=0
+    save_baseline "vms update" || saved=$?
+    if [ "$saved" != 0 ]; then
         if [ -f "$VM_HOME/baseline/saved" ]; then       # the next run restores the baseline from before this update
             if [ -n "$was" ]; then printf '%s\n' "$was" > "$VM_HOME/updated"; else rm -f "$VM_HOME/updated"; fi
             echo "vms: $VM is updated, but its baseline isn't: the next run restores the one from before this update" >&2
         else
             echo "vms: $VM is updated, with no baseline: runs start it as it was left until one is saved (vms baseline $VM)" >&2
         fi
-        return 1
+        return "$saved"
     fi
 }
 

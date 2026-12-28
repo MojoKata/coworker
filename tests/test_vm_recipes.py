@@ -21,7 +21,12 @@ VMS = str(ROOT / "libexec" / "vms")
 DOCKER = """#!/bin/sh
 echo "docker $*" >> "$FAKE_LOG"
 case $1 in
-  inspect) [ -f "$FAKE_UP" ] && echo true || { [ -f "$FAKE_EXISTS" ] || exit 1; echo false; } ;;
+  inspect)                                        # vms' format: the state, the restart policy, the last exit's code
+    [ -z "${FAKE_INSPECT_FAILS:-}" ] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
+    if [ -f "$FAKE_UP" ]; then s=running
+    elif [ -f "$FAKE_EXISTS" ]; then s=exited
+    else echo "Error: No such object" >&2; exit 1; fi
+    echo "${FAKE_STATUS:-$s}|${FAKE_POLICY-no}|0" ;;
   run) touch "$FAKE_UP" "$FAKE_EXISTS"            # a new container installs a disk into what's mounted as /storage
     for a; do case $a in *:/storage) echo "a new disk" > "${a%:/storage}/data.img"; echo "its variables" > "${a%:/storage}/windows.vars" ;; esac; done ;;
   start) [ -z "${FAKE_NO_START:-}" ] || exit 1; touch "$FAKE_UP" "$FAKE_EXISTS" ;;
@@ -489,6 +494,45 @@ class Recipes(Case):
         self.built()
         res = self.use(rc=69, FAKE_NO_START="1")
         self.assertIn("couldn't start coworker-win10", res.stderr)
+
+    def refused_untouched(self, **env):
+        """A run, an update and a baseline are each refused with 69, and nothing is copied, started or stopped."""
+        Path(self.env["FAKE_LOG"]).write_text("")
+        if (self.tmp / "seen").exists():
+            (self.tmp / "seen").unlink()
+        errs = [self.use(rc=69, **env).stderr, self.vms("update", "win10", rc=69, **env).stderr,
+                self.vms("baseline", "win10", "--yes", rc=69, **env).stderr]
+        log = self.log()
+        for word in ("cp ", "docker start", "docker stop", "schtasks"):
+            self.assertNotIn(word, log)
+        self.assertFalse((self.tmp / "seen").exists())                    # COMMAND never ran
+        self.assertEqual(self.disk(), "a new disk\nleft by a run\n")
+        self.assertEqual(self.disk("baseline"), "a new disk\n")
+        self.assertFalse((self.vm / "restoring").exists())
+        return errs
+
+    def test_a_container_docker_cant_describe_is_not_taken_for_stopped(self):
+        self.built()
+        self.use()
+        for err in self.refused_untouched(FAKE_INSPECT_FAILS="1"):
+            self.assertIn("docker doesn't say what state coworker-win10 is in (Cannot connect to the Docker daemon)", err)
+
+    def test_a_container_that_is_neither_running_nor_stopped_is_refused(self):
+        self.built()
+        self.use()
+        for status in ("restarting", "paused", "dead"):
+            for err in self.refused_untouched(FAKE_STATUS=status):
+                self.assertIn(f"neither running nor stopped (docker says: {status})", err)
+
+    def test_a_restart_policy_refuses_the_baselines_copies(self):
+        self.built()
+        self.use()
+        for policy in ("always", "unless-stopped", "on-failure"):
+            for err in self.refused_untouched(FAKE_POLICY=policy):
+                self.assertIn(f"has the restart policy '{policy}'", err)
+                self.assertIn("docker update --restart=no coworker-win10", err)
+        self.use(FAKE_POLICY="")                                           # docker's other spelling of "no"
+        self.assertEqual((self.tmp / "seen").read_text(), "a new disk\n")
 
     def test_without_reflink_a_baseline_is_refused_not_copied_in_full(self):
         self.built()
