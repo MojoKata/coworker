@@ -163,7 +163,7 @@ run_locked() {  # under the lock: if the VM is down, restore its baseline and st
                 # stops it and starts from the baseline, as every run does
     eval "$(env_of "$VM")"
     export VM_HOME VM_OS VM_CONTAINER VM_SSH_HOST VM_SSH_PORT VM_SSH_USER VM_SSH_KEY VM_KNOWN_HOSTS
-    STARTED=0; STATE=""
+    STARTED=0; STATE=""; TOOK=0
     if [ -n "$VM_CONTAINER" ]; then vm_state || return $?; fi
     if [ "$STATE" = running ] && has_baseline; then
         who=$(cat "$VM_HOME/left-running" 2>/dev/null || true)
@@ -176,6 +176,8 @@ run_locked() {  # under the lock: if the VM is down, restore its baseline and st
             echo "$VM is already running, left so by $P's own --keep-vm: not restored to its baseline, this run starts on the state it is in"
         elif [ "$KEEPSTATE" = 1 ]; then
             echo "$VM is $by: neither stopped nor restored (--keep-state), this run starts on the state it is in"
+            rm -f "$VM_HOME/left-running"               # its state is no longer only theirs: the note would say it is
+            TOOK=1
         else
             echo "$VM is $by: stopping it, so that this run starts from the baseline"
             take=1
@@ -188,17 +190,26 @@ run_locked() {  # under the lock: if the VM is down, restore its baseline and st
     fi
     if [ "$STATE" = stopped ]; then
         restore_baseline || return $?
-        rm -f "$VM_HOME/left-running"                   # whoever left it running, it has been stopped since
-        echo "starting $VM ($VM_CONTAINER)"
-        docker start "$VM_CONTAINER" >/dev/null || { echo "vms: couldn't start $VM_CONTAINER" >&2; return 69; }
-        STARTED=1
-        trap 'stop_started; exit 130' INT TERM HUP
+        start_vm || return $?
     fi
     rc=0
     "$DEPS" vm-guest "$VM" --wait "${COWORKER_VM_BOOT_WAIT:-900}" || rc=$?
     [ "$rc" = 0 ] && { "$@" || rc=$?; }
+    if [ "$TOOK" = 1 ] && [ "$KEEP" = 1 ]; then        # taken as it was (--keep-state) and kept: this project's now
+        printf '%s\n' "$P" > "$VM_HOME/left-running" || echo "vms: couldn't write $VM_HOME/left-running: the next run will stop $VM and restore it" >&2
+        echo "$VM left running (--keep-vm): stopping it is $P's now"
+    fi
     stop_started
     return "$rc"
+}
+
+start_vm() {    # start the stopped container. left-running goes first: it names the project whose
+                # --keep-vm left the VM running, and whoever that was, the VM has been stopped since
+    rm -f "$VM_HOME/left-running"
+    echo "starting $VM ($VM_CONTAINER)"
+    docker start "$VM_CONTAINER" >/dev/null || { echo "vms: couldn't start $VM_CONTAINER" >&2; return 69; }
+    STARTED=1
+    trap 'stop_started; exit 130' INT TERM HUP
 }
 
 vm_state() {    # what docker says of the VM's container: STATE (running or stopped), POLICY (its restart
@@ -456,7 +467,7 @@ END
         [ ! -d baseline ] || mv baseline "$old/baseline"     # the old disk's: never restored over the new one
         echo "$VM: the old disk is $H/$old; delete it once the new VM works"
     fi
-    rm -rf baseline baseline.old baseline.new restoring
+    rm -rf baseline baseline.old baseline.new restoring left-running    # the old container's and the old disk's
     mkdir storage
     cp oem/vmctl.py storage/vmctl.py
     set -- -v "$H/storage:/storage" -v "$H/oem:/oem"
@@ -641,12 +652,7 @@ update_locked() {
         fi
         restore_baseline || return $?
     fi
-    if [ "$STATE" = stopped ]; then
-        echo "starting $VM ($VM_CONTAINER)"
-        docker start "$VM_CONTAINER" >/dev/null || { echo "vms: couldn't start $VM_CONTAINER" >&2; return 69; }
-        STARTED=1
-        trap 'stop_started; exit 130' INT TERM HUP
-    fi
+    if [ "$STATE" = stopped ]; then start_vm || return $?; fi
     was=$(cat "$VM_HOME/updated" 2>/dev/null || true)
     rc=0
     wait_ssh yes "${COWORKER_VM_BOOT_WAIT:-900}" || rc=$?

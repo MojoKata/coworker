@@ -566,7 +566,39 @@ class Recipes(Case):
         self.assertEqual((self.tmp / "seen").read_text(), "a new disk\nleft by a run\n")
         for word in ("cp ", "docker start", "docker stop"):
             self.assertNotIn(word, self.log())
-        self.assertEqual((self.vm / "left-running").read_text(), "one\n")   # still one's to stop
+        self.assertFalse((self.vm / "left-running").exists())             # its state isn't only one's any more,
+        self.assertTrue(Path(self.env["FAKE_UP"]).exists())
+        out = self.use().stdout                                            # so one's next run starts from the baseline
+        self.assertIn("no project's --keep-vm left it so: stopping it", out)
+        self.assertEqual((self.tmp / "seen").read_text(), "a new disk\n")
+
+    def test_keep_state_with_keep_vm_makes_another_projects_running_vm_this_projects(self):
+        self.built()
+        self.use("--keep-vm")
+        out = self.use("--keep-state", "--keep-vm", project="two").stdout
+        self.assertIn("win10 left running (--keep-vm): stopping it is two's now", out)
+        self.assertEqual((self.vm / "left-running").read_text(), "two\n")
+        self.assertTrue(Path(self.env["FAKE_UP"]).exists())
+        self.use(project="two")                                            # two's runs go on from its state,
+        self.assertEqual((self.tmp / "seen").read_text(), "a new disk\nleft by a run\nleft by a run\n")
+        self.use(project="one")                                            # and one's starts from the baseline
+        self.assertEqual((self.tmp / "seen").read_text(), "a new disk\n")
+
+    def test_every_start_through_vms_clears_the_note_of_who_left_it_running(self):
+        self.built()
+        self.use("--keep-vm")
+        Path(self.env["FAKE_UP"]).unlink()                                 # one stopped it, as is its to do: the note is stale
+        self.assertEqual((self.vm / "left-running").read_text(), "one\n")
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        self.vms("update", "win10", rc=0)                                  # restored, started, updated, stopped
+        self.assertFalse((self.vm / "left-running").exists())
+        Path(self.env["FAKE_UP"]).touch()                                  # started by hand after it: not "one's" to keep
+        self.use(project="one")
+        self.assertEqual((self.tmp / "seen").read_text(), "a new disk\n")
+        (self.vm / "left-running").write_text("one\n")
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        self.vms("create", "win10", "--yes", rc=0)                         # a new container: no one left it running
+        self.assertFalse((self.vm / "left-running").exists())
 
     def test_another_projects_running_vm_that_wont_stop_is_not_run_on(self):
         self.built()

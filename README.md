@@ -358,7 +358,10 @@ that the VM's recipe names (`BASELINE` in `recipe.env`; for `win10`, `data.img`,
   stop), restored and started, and the run says whose VM it stopped. So no project's run starts on
   what another project left, and a project that leaves the VM running loses the guest's state to the
   next project's run: what it wants to keep is copied out, as at the end of any run. With
-  `--keep-state` a run takes the running VM as it is, whoever left it. `vms baseline` refuses a
+  `--keep-state` a run takes the running VM as it is, whoever left it; the note of who left it
+  running goes then (its state is no longer only theirs), so the run after starts from the
+  baseline, unless this run says `--keep-vm` too and so makes the VM its own project's. The note
+  goes as well whenever `vms` starts the container (`run`, `update`, `create`). `vms baseline` refuses a
   running VM (exit 1, naming who left it running), and so does `vms update` of a VM that has a
   baseline, rather than save a project's state as everyone's: stop it first. A VM with no baseline (none saved yet, or a recipe that names no
   `BASELINE`, or no recipe or container) is updated as it is found, running or not, and left as it
