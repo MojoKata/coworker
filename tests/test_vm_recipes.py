@@ -798,6 +798,25 @@ class Recipes(Case):
         self.assertFalse((self.tmp / "seen").exists())
         self.assertNotIn("docker start", self.log())
 
+    def test_an_earlier_unfinished_restores_mark_outlives_a_restore_stopped_before_its_renames(self):
+        self.built()
+        self.use()
+        (self.vm / "storage" / "windows.vars").unlink()
+        (self.vm / "storage" / "windows.vars").mkdir()
+        self.use(rc=69)                                                    # a restore that stops half way: the disk is in parts
+        (self.vm / "storage" / "windows.vars").rmdir()
+        (self.vm / "storage" / "windows.vars").write_text("the run's variables\n")
+        self.assertTrue((self.vm / "restoring").exists())
+        self.asks()
+        res = self.use(rc=69, FAKE_UP_AT_INSPECT="2")                      # the next one, stopped before it renames anything
+        self.assertIn("started by something other than vms", res.stderr)
+        self.assertEqual((self.vm / "storage" / "windows.vars").read_text(), "the run's variables\n")
+        self.assertTrue((self.vm / "restoring").exists())                 # the disk is still in parts, and still says so
+        out = self.use("--keep-state").stdout                              # so the VM, now running, is stopped and restored
+        self.assertIn("running on a disk whose restore didn't finish", out)
+        self.assertEqual((self.vm / "storage" / "windows.vars").read_text(), "its variables\n")
+        self.assertFalse((self.vm / "restoring").exists())
+
     def test_a_container_started_outside_vms_during_the_renames_is_not_used(self):
         self.built()
         self.use()

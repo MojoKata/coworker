@@ -330,6 +330,7 @@ restore_baseline() { # before a stopped VM is started: storage/'s files as basel
         echo "$VM: the last restore didn't finish: restoring it, --keep-state or not"
     fi
     no_restart_policy || return $?
+    marked=0; [ ! -e "$VM_HOME/restoring" ] || marked=1  # an earlier restore's mark: the disk is already part old, part new
     : > "$VM_HOME/restoring" || return 69              # stays until every file is back: the next start restores again
     for f in "$B"/*; do
         n=${f##*/}
@@ -338,9 +339,10 @@ restore_baseline() { # before a stopped VM is started: storage/'s files as basel
     done
     # The files are renamed one at a time, so a container started between two renames would boot the
     # disk of one save with the variables of another. It is looked at just before the renames (nothing
-    # is replaced yet: the disk is whole, as it was left) and just after (the mark stays: the VM is not
-    # used, and the next start restores again).
-    still_stopped restored || { restore_failed; rm -f "$VM_HOME/restoring"; return 69; }
+    # is replaced yet: the disk is whole, as it was left, unless an earlier restore left it in parts,
+    # whose mark then stays) and just after (the mark stays: the VM is not used, and the next start
+    # restores again).
+    still_stopped restored || { restore_failed; [ "$marked" = 1 ] || rm -f "$VM_HOME/restoring"; return 69; }
     for f in "$B"/*; do
         n=${f##*/}
         [ "$n" != saved ] || continue
