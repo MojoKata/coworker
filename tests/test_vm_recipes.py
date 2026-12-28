@@ -546,6 +546,19 @@ class Recipes(Case):
         self.use()
         self.assertEqual((self.tmp / "seen").read_text(), "a new disk\n")   # what it did is gone
 
+    def test_baseline_with_a_command_says_so_when_the_vm_never_answers_and_the_command_never_ran(self):
+        self.built()
+        Path(self.env["FAKE_LOG"]).write_text("")
+        res = self.vms("baseline", "win10", "--yes", *self.tools(), rc=69, COWORKER_SSH="false", COWORKER_VM_BOOT_WAIT="1")
+        self.assertIn("win10: no SSH after 1 s", res.stderr)
+        self.assertIn("win10 didn't answer on SSH after its start, so sh wasn't run: nothing is saved", res.stderr)
+        self.assertNotIn("exited", res.stderr)                            # it isn't COMMAND's exit
+        self.assertFalse((self.tmp / "found").exists())
+        self.assertIn("docker stop -t 120 coworker-win10", self.log())    # started for nothing: stopped again
+        self.assertFalse(Path(self.env["FAKE_UP"]).exists())
+        self.assertEqual(self.disk("baseline"), "a new disk\n")
+        self.assertNotIn(f"{self.vm}/storage/data.img {self.vm}/baseline.new", self.log())
+
     def test_baseline_with_a_command_whose_stop_isnt_proven_clean_saves_nothing(self):
         self.built()
         for end, said in (("forced", "the guest didn't shut down by itself"), ("killed", "doesn't show a stop that finished")):

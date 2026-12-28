@@ -451,9 +451,13 @@ baseline_locked() { # baseline_locked [COMMAND [ARG...]]
     based=0; ! has_baseline || based=1
     restore_baseline || return $?
     start_vm || return $?
+    if ! wait_ssh yes "${COWORKER_VM_BOOT_WAIT:-900}"; then    # not COMMAND's failure: it was never run
+        stop_started
+        echo "vms: $VM didn't answer on SSH after its start, so ${1##*/} wasn't run: nothing is saved, and nothing in the guest was changed by it" >&2
+        return 69
+    fi
     rc=0
-    wait_ssh yes "${COWORKER_VM_BOOT_WAIT:-900}" || rc=$?
-    [ "$rc" = 0 ] && { "$@" || rc=$?; }
+    "$@" || rc=$?
     stop_started
     if [ "$rc" != 0 ]; then
         if [ "$based" = 1 ]; then
