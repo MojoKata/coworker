@@ -28,7 +28,7 @@ The other files in `storage/` are dockurr's own notes of what it installed (`win
 so the container sees an installed Windows and never starts setup again.
 
 `vms create win10` and `vms update win10` save the baseline when they finish, `vms baseline win10
---yes` saves it on a human's say-so, and `vms run win10 ...` copies it back before it starts the
+--yes -- COMMAND` saves it on a human's say-so at the end of `COMMAND`'s work in the guest, and `vms run win10 ...` copies it back before it starts the
 stopped VM (the coworker README, "A VM's baseline"). Each copy is a reflink (`cp --reflink=always`),
 so the filesystem under `$COWORKER_HOME/vms` needs reflinks (`xfs_info` shows `reflink=1`).
 The copies are of a stopped VM, so `coworker-win10` is started only through `vms` (never `docker

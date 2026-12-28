@@ -18,11 +18,12 @@
 #                                                         replacing the one there (a human's call: --yes)
 #   vms update  VM                                        from its baseline: the recipe's settings, then
 #                                                         Windows Update until nothing is left, under the lock
-#   vms baseline VM [--yes] [-- COMMAND [ARG...]]         save the stopped VM's disk as its baseline, which
-#                                                         every later run starts from (a human's call: --yes).
-#                                                         With COMMAND: restore the baseline, start the VM,
-#                                                         run COMMAND (which installs what every project
-#                                                         needs), stop it, and save if COMMAND exited 0
+#   vms baseline VM [--yes] -- COMMAND [ARG...]           the baseline every later run starts from, saved by
+#                                                         hand (a human's call: --yes): restore the baseline
+#                                                         (none yet: the VM as it is), start the VM, run
+#                                                         COMMAND (which installs what every project needs;
+#                                                         "true" changes nothing), stop it, and save if
+#                                                         COMMAND exited 0 and the stop is proven clean
 #
 # Beside each VM's folder (its README.md and vm.env): an empty VM.<project> per project that claims
 # it, and VM.lock, which names the holder while a run holds it. In a VM's folder, baseline/ holds the
@@ -32,7 +33,7 @@ set -eu
 HOMEDIR=${COWORKER_HOME:-$HOME/coworker}
 DIR=$HOMEDIR/vms
 RECIPES=$HOMEDIR/recipes
-USAGE="usage: vms run VM DIR [--keep-vm] [--keep-state] [--no-wait] -- COMMAND [ARG...] | claim VM PROJECT | release VM PROJECT | lock VM PROJECT [--no-wait] -- COMMAND [ARG...] | env VM | list | create VM [--yes] | update VM | baseline VM [--yes] [-- COMMAND [ARG...]]"
+USAGE="usage: vms run VM DIR [--keep-vm] [--keep-state] [--no-wait] -- COMMAND [ARG...] | claim VM PROJECT | release VM PROJECT | lock VM PROJECT [--no-wait] -- COMMAND [ARG...] | env VM | list | create VM [--yes] | update VM | baseline VM [--yes] -- COMMAND [ARG...]"
 DEPS="$(cd "$(dirname "$0")" && pwd)/deps"
 usage() { echo "$USAGE" >&2; exit 2; }
 
@@ -250,9 +251,8 @@ shut_down_cleanly() { # 1 unless the container's log since its last start proves
                       # another one, and a log docker won't give says nothing. The exit code doesn't
                       # tell: the image ends a clean stop with the signal's code (143), as a forced one
     can_prove_clean_end || return $?
-    # what to do about a refusal: with a COMMAND, the whole step again, never a run and then a save
-    # by hand, between which another project's run could come (AGAIN, from baseline_locked)
-    again=${AGAIN:-"Start it and let vms stop it (a vms run with --keep-state does both), then: vms baseline $VM --yes"}
+    # what to do about a refusal is the caller's to say (AGAIN): the whole step again, whichever it was
+    again=${AGAIN:-"Have vms start it and stop it once more, and save it then: vms baseline $VM --yes -- true"}
     log=$(docker logs --since "$STARTEDAT" "$VM_CONTAINER" 2>&1) || {
         echo "vms: $VM: docker doesn't give $VM_CONTAINER's log, which says how the guest was shut down: its disk isn't saved as the baseline" >&2
         return 1
@@ -358,7 +358,7 @@ has_baseline() { # the VM has a baseline (B: its folder); one a save moved aside
 restore_baseline() { # before a stopped VM is started: storage/'s files as baseline/ has them. 69 when it
                      # can't be done: the VM isn't started on a disk that is part old, part new
     if ! has_baseline; then
-        echo "$VM has no baseline (vms baseline $VM): started as it was left"
+        echo "$VM has no baseline (vms baseline $VM --yes -- COMMAND makes one): started as it was left"
         return 0
     fi
     if [ "${KEEPSTATE:-0}" = 1 ]; then
@@ -415,40 +415,28 @@ baseline() {    # a human's call: it changes what every claimant's runs start fr
     YES=0
     [ "${1:-}" = --yes ] && { YES=1; shift; }
     [ "${COWORKER_UNATTENDED:-}" = 1 ] && YES=1
-    case ${1:-} in
-        '') [ $# = 0 ] || usage ;;
-        --) shift; [ $# -gt 0 ] || usage ;;
-        *) usage ;;
-    esac
+    [ "${1:-}" = -- ] && [ $# -gt 1 ] || {
+        echo "vms baseline $VM --yes -- COMMAND [ARG...]: a baseline is saved by hand only at the end of a COMMAND run in the VM, started from its baseline and stopped by vms, never from a disk as someone left it. COMMAND makes the guest as every run is to find it; \"true\" changes nothing (the first baseline of a VM that is already so)" >&2
+        exit 2
+    }
+    shift
     [ -f "$DIR/$VM/vm.env" ] || { echo "vms: no $DIR/$VM/vm.env (README.md, \"vm.env\")" >&2; exit 1; }
     if [ "$YES" != 1 ]; then
         c=$(claims_of "$VM")
-        if [ $# -gt 0 ]; then
-            echo "vms baseline $VM -- COMMAND restores $VM's baseline, starts it, runs COMMAND in it, stops it and saves" >&2
-            echo "the result as its baseline, replacing the last one:" >&2
-        else
-            echo "vms baseline $VM saves $VM's disk as it is now (stopped) as its baseline, replacing the last one:" >&2
-        fi
+        echo "vms baseline $VM -- COMMAND restores $VM's baseline, starts it, runs COMMAND in it, stops it and saves" >&2
+        echo "the result as its baseline, replacing the last one:" >&2
         echo "every run starts from it, for every project that claims it:${c:- none yet}. A human's call:" >&2
-        echo "    vms baseline $VM --yes${1:+ -- COMMAND}" >&2
+        echo "    vms baseline $VM --yes -- COMMAND" >&2
         exit 3
     fi
     lock "$VM" coworker -- baseline_locked "$@"
 }
 
-baseline_locked() { # baseline_locked [COMMAND [ARG...]]
+baseline_locked() { # baseline_locked COMMAND [ARG...]
     [ ! -f "$RECIPES/$VM/recipe.env" ] || . "$RECIPES/$VM/recipe.env"
     eval "$(env_of "$VM")"
-    if [ $# = 0 ]; then                                 # the stopped VM, as it is
-        if [ -e "$VM_HOME/restoring" ]; then
-            echo "vms: $VM: the last restore of its baseline didn't finish, so its disk is part old, part new: not saved (a vms run restores it)" >&2
-            return 1
-        fi
-        save_baseline "vms baseline"
-        return
-    fi
-    # With COMMAND, the one step that adds to what every run finds: from the baseline (or, with none
-    # yet, from the VM as it is), COMMAND's work in the started VM, a stop, and the save. What would
+    # The one step that adds to what every run finds, and the only save by hand: from the baseline (or,
+    # with none yet, from the VM as it is), COMMAND's work in the started VM, a stop, and the save. What would
     # refuse the save is looked at first, so COMMAND's work isn't done for nothing; and it is saved
     # only if COMMAND exited 0 and the stop is proven clean.
     export VM_HOME VM_OS VM_CONTAINER VM_SSH_HOST VM_SSH_PORT VM_SSH_USER VM_SSH_KEY VM_KNOWN_HOSTS
@@ -477,8 +465,8 @@ baseline_locked() { # baseline_locked [COMMAND [ARG...]]
         return 69
     fi
     # what becomes of COMMAND's work when it isn't saved: it stays on the stopped disk until a start
-    # restores the baseline, so the two things that don't restore first are named
-    gone="the next vms run restores the baseline as it was, unless it says --keep-state (it then starts on what ${1##*/} left), and a plain vms baseline $VM --yes before a restore would save what ${1##*/} left"
+    # restores the baseline, so the one start that doesn't restore first is named
+    gone="the next vms run restores the baseline as it was, unless it says --keep-state (it then starts on what ${1##*/} left)"
     # COMMAND has a deadline (COWORKER_VM_COMMAND_WAIT, seconds): it runs holding the lock every
     # project's runs wait for, and an installer that waits for an answer no one gives would hold it
     # for good. timeout ends COMMAND and what it started (TERM, and KILL 30 s later) and exits 124;
@@ -617,9 +605,10 @@ END
     printf '%s  built from the recipe of coworker %s\n' "$(date -u '+%Y-%m-%d %H:%M UTC')" "$(cat "$HOMEDIR/VERSION" 2>/dev/null || echo '?')" >> history
     echo "$VM: built; stopping it (vms run starts it when a project needs it)"
     docker stop -t 120 "$C" >/dev/null
+    AGAIN="Have vms start it and stop it once more, and save it then: vms baseline $VM --yes -- true"
     save_baseline "vms create" || {
         saved=$?
-        echo "vms: $VM is built, with no baseline: runs start it as it was left until one is saved (vms baseline $VM)" >&2
+        echo "vms: $VM is built, with no baseline: runs start it as it was left until one is saved (vms baseline $VM --yes -- true)" >&2
         return "$saved"
     }
 }
@@ -774,7 +763,7 @@ update_locked() {
         # the update is made on the baseline and saved as the next one, so nothing a run left behind
         # is saved with it: both take a stopped VM. With no baseline to start from, the update is
         # made on the VM as it is found and nothing is saved: its disk holds whatever the runs before
-        # left, and the first baseline is a human's (vms baseline)
+        # left, and the first baseline is a human's (vms baseline VM --yes -- COMMAND)
         BASED=1
         if [ "$STATE" = running ]; then
             who=$(cat "$VM_HOME/left-running" 2>/dev/null || true)
@@ -791,10 +780,11 @@ update_locked() {
     stop_started
     [ "$rc" = 0 ] || return "$rc"
     if [ "$BASED" != 1 ]; then
-        [ -z "$VM_CONTAINER" ] || [ -z "${BASELINE:-}" ] || echo "$VM has no baseline, and vms update doesn't make the first one: it would save whatever the runs before left. Once the guest is as every run is to find it (their leftovers gone, the tools everyone needs installed) and stopped: vms baseline $VM --yes"
+        [ -z "$VM_CONTAINER" ] || [ -z "${BASELINE:-}" ] || echo "$VM has no baseline, and vms update doesn't make the first one: it would save whatever the runs before left. The first one is made by hand: vms baseline $VM --yes -- COMMAND, where COMMAND leaves the guest as every run is to find it (the runs' leftovers gone, the tools everyone needs installed; true, if it is so already)"
         return 0
     fi
     saved=0
+    AGAIN="Run it again, which starts from the baseline and stops the VM once more: vms update $VM"
     save_baseline "vms update" || saved=$?
     if [ "$saved" != 0 ]; then                          # the next run restores the baseline from before this update
         if [ -n "$was" ]; then printf '%s\n' "$was" > "$VM_HOME/updated"; else rm -f "$VM_HOME/updated"; fi
