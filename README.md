@@ -365,13 +365,23 @@ that the VM's recipe names (`BASELINE` in `recipe.env`; for `win10`, `data.img`,
   or a filesystem without reflinks, found by a throwaway copy) is looked at before the VM is
   started, so `COMMAND`'s work isn't done for nothing.
   No run comes in between, as one could between a `run --keep-state` and a `vms baseline`. For
-  example, an installer copied to the guest and run there with the VM's own `scp.sh` and `ssh.sh`:
+  example, a script that copies an installer to the guest and runs it there, with the VM's own
+  `scp.sh` and `ssh.sh`:
 
-      coworker/bin/vms baseline win10 --yes -- sh -c '
-          "$VM_HOME/scp.sh" python-3.13.1-amd64.exe "$VM_SSH_USER@127.0.0.1:C:/coworker/" &&
-          "$VM_HOME/ssh.sh" "C:\\coworker\\python-3.13.1-amd64.exe /quiet InstallAllUsers=1 PrependPath=1" &&
-          "$VM_HOME/ssh.sh" "python --version"'
+      #!/bin/sh
+      # install-python.sh, run as: coworker/bin/vms baseline win10 --yes -- ./install-python.sh
+      set -eu
+      exe=python-3.13.1-amd64.exe
+      "$VM_HOME/scp.sh" "$exe" "$VM_SSH_USER@127.0.0.1:C:/coworker/"
+      "$VM_HOME/ssh.sh" "\$p = Start-Process -Wait -PassThru C:\\coworker\\$exe -ArgumentList '/quiet','InstallAllUsers=1'
+                         Remove-Item C:\\coworker\\$exe
+                         exit \$p.ExitCode"
+      "$VM_HOME/ssh.sh" "& 'C:\\Program Files\\Python313\\python.exe' --version"
 
+  The guest's SSH shell is PowerShell, which starts a graphical installer and comes straight back:
+  `Start-Process -Wait -PassThru` waits for it and gives its exit code, which the script passes on
+  so that a failed install saves nothing. The tool is checked by its full path, since a session's
+  `PATH` is the one it began with, and the uploaded installer is removed so it isn't saved too.
   The VM's own `README.md` lists what its baseline holds for everyone, so add the tool there too.
 - **Restored** by `vms run` before it starts a stopped VM, under the lock it holds: at the start of
   a run rather than its end, so a run that crashed or was killed never leaves its state for the
