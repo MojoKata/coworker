@@ -367,9 +367,14 @@ that the VM's recipe names (`BASELINE` in `recipe.env`; for `win10`, `data.img`,
   deadline, since it runs holding the lock that every project's runs wait for:
   `COWORKER_VM_COMMAND_WAIT` seconds (3600 unless set). A `COMMAND` still running then (an
   installer waiting for an answer no one gives) is ended with what it started (`timeout`: TERM, and
-  KILL 30 s later; run from a terminal, where `COMMAND` stays in the terminal's own process group
-  so that it can read it, only `COMMAND` itself is ended, and what it started is the person's at
-  the terminal to end), the VM is stopped, nothing is saved, and the exit is **124**. Until a start
+  KILL 30 s later for `COMMAND`; then whatever is left of `COMMAND`'s process group is killed, as
+  it is whenever `COMMAND` ends, so nothing it started outlives it), the VM is stopped, nothing is
+  saved, and the exit is **124**. That is also the exit of a `COMMAND` that exits 124 by itself
+  before the deadline: the message tells them apart (`hadn't finished after N s` for the deadline,
+  `exited 124` for the other). Run from a terminal, `COMMAND` stays in the terminal's own process
+  group so that it can read it, and only `COMMAND` itself is ended: what it started there is left
+  running, for the person at the terminal to end (Ctrl-C reaches it). Nothing left behind, there
+  or in a session of its own, can keep the VM's lock: `COMMAND` isn't given it. Until a start
   restores it, what `COMMAND` did is still on the stopped disk: a run that says `--keep-state`
   starts on it (a save by hand doesn't take it: it restores first). What would refuse
   the save anyway (a running VM, a restart policy, a recipe without its words, a container of

@@ -12,6 +12,7 @@ import os
 import pty
 import re
 import select
+import signal
 import shutil
 import subprocess
 import termios
@@ -607,6 +608,46 @@ class Recipes(Case):
         self.use()
         self.assertEqual((self.tmp / "seen").read_text(), "a new disk\n")
 
+    def gone(self, pid, within=10):
+        end = time.time() + within
+        while Path(f"/proc/{pid}").exists() and time.time() < end:
+            time.sleep(0.05)
+        return not Path(f"/proc/{pid}").exists()
+
+    def lock_is_free(self):
+        return subprocess.run(["flock", "-n", str(self.home / "vms" / "win10.lock"), "true"]).returncode == 0
+
+    def test_what_a_command_started_doesnt_outlive_it_or_keep_the_vms_lock(self):
+        self.built()
+        pid = self.tmp / "pid"
+        deaf = f'trap "" TERM; echo $$ > {pid}; while :; do sleep 1; done'       # started by COMMAND, and it ignores TERM
+        res = self.vms("baseline", "win10", "--yes", "--", "sh", "-c", f"sh -c '{deaf}' & wait", rc=124, COWORKER_VM_COMMAND_WAIT="1")
+        self.assertIn("hadn't finished after 1 s", res.stderr)
+        self.assertTrue(self.gone(pid.read_text().strip()))                # at the deadline
+        self.assertTrue(self.lock_is_free())
+        pid.unlink()
+        self.vms("baseline", "win10", "--yes", "--", "sh", "-c", f"sh -c '{deaf}' & while [ ! -s {pid} ]; do sleep 0.1; done", rc=0)
+        self.assertTrue(self.gone(pid.read_text().strip()))                # and when COMMAND ends by itself, leaving it behind
+        self.assertTrue(self.lock_is_free())
+        self.assertIn("by vms baseline -- sh", (self.vm / "baseline" / "saved").read_text())
+
+    def test_what_a_command_left_outside_its_group_cant_hold_the_vms_lock(self):
+        self.built()
+        pid = self.tmp / "pid"
+        away = f"setsid sh -c 'echo $$ > {pid}; exec sleep 300' > /dev/null 2>&1 & while [ ! -s {pid} ]; do sleep 0.1; done"   # a session of its own
+        try:
+            self.vms("baseline", "win10", "--yes", "--", "sh", "-c", away, rc=0)
+            self.assertTrue(Path(f"/proc/{pid.read_text().strip()}").exists())    # out of vms' reach,
+            self.assertTrue(self.lock_is_free())                           # but it was never given the lock
+            self.use()                                                     # so the next run doesn't wait for it
+            self.assertNotIn(" 9 ->", subprocess.run(["ls", "-l", f"/proc/{pid.read_text().strip()}/fd"], capture_output=True, text=True).stdout)
+        finally:
+            if pid.exists() and pid.read_text().strip():
+                try:
+                    os.kill(int(pid.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
     def test_a_signal_to_vms_ends_the_command_stops_the_vm_and_saves_nothing(self):
         self.built()
         pid = self.tmp / "pid"
@@ -661,7 +702,7 @@ class Recipes(Case):
         """dash gives a background command /dev/null whatever "<&0" says (the tests' sh may be bash, which
         doesn't): vms keeps its input as another descriptor and hands that over."""
         text = (ROOT / "libexec" / "vms").read_text()
-        self.assertIn('exec 8<&0\n    timeout $fg -k 30 "$wait" "$@" <&8 8<&- &', text)
+        self.assertIn('exec 8<&0\n    timeout $fg -k 30 "$wait" "$@" <&8 8<&- 9>&- &', text)
         self.assertNotIn("<&0 &", text)
 
     def test_a_command_that_exits_124_by_itself_is_a_command_that_failed_and_a_bad_deadline_is_refused(self):

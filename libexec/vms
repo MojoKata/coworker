@@ -432,6 +432,12 @@ baseline() {    # a human's call: it changes what every claimant's runs start fr
     lock "$VM" coworker -- baseline_locked "$@"
 }
 
+end_group() {   # kill what is left of COMMAND's process group, which is timeout's own (its ID is timeout's
+                # PID) unless COMMAND ran on a terminal, in vms' group: there nothing is killed
+    [ -z "$fg" ] || return 0
+    kill -KILL -- "-$tpid" 2>/dev/null || :
+}
+
 baseline_locked() { # baseline_locked COMMAND [ARG...]
     [ ! -f "$RECIPES/$VM/recipe.env" ] || . "$RECIPES/$VM/recipe.env"
     eval "$(env_of "$VM")"
@@ -480,14 +486,19 @@ baseline_locked() { # baseline_locked COMMAND [ARG...]
     #   stopped at its first read, till the deadline), so there timeout leaves COMMAND in vms'
     #   group (--foreground). The deadline then ends COMMAND itself and not what it started, which
     #   is left to the person at the terminal, whose Ctrl-C reaches the whole group.
+    # What COMMAND started may outlive it: timeout is done when COMMAND is, whatever is left of its
+    # group (something that ignored TERM, say). So when COMMAND is over, by any road, what is left of
+    # its group is killed (end_group); and COMMAND is never given the VM's lock (fd 9, closed for
+    # it), so nothing it leaves outside that group, or on a terminal, can hold the lock after vms.
     rc=0; began=$(date +%s)
     fg=""; [ ! -t 0 ] || fg=--foreground
     exec 8<&0
-    timeout $fg -k 30 "$wait" "$@" <&8 8<&- &
+    timeout $fg -k 30 "$wait" "$@" <&8 8<&- 9>&- &
     tpid=$!
     exec 8<&-
-    trap 'kill "$tpid" 2>/dev/null || :; wait "$tpid" 2>/dev/null || :; stop_started; exit 130' INT TERM HUP   # || : for set -e
+    trap 'kill "$tpid" 2>/dev/null || :; wait "$tpid" 2>/dev/null || :; end_group; stop_started; exit 130' INT TERM HUP   # || : for set -e
     wait "$tpid" || rc=$?
+    end_group
     trap 'stop_started; exit 130' INT TERM HUP
     if [ "$rc" = 124 ] && [ $(( $(date +%s) - began )) -ge "$wait" ]; then
         stop_started
