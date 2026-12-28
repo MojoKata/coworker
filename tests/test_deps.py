@@ -519,9 +519,10 @@ if __name__ == "__main__":
 
 
 DOCKER = """#!/bin/sh
-# docker inspect|start|stop for the stand-in VM: running while FAKE_UP exists
+# docker inspect|start|stop for the stand-in VM: running while FAKE_UP exists. inspect answers vms'
+# format: the state, the restart policy, when it was last started, its image's ID and reference
 case $1 in
-  inspect) [ -f "$FAKE_UP" ] && echo true || echo false ;;
+  inspect) [ -f "$FAKE_UP" ] && s=running || s=exited; echo "$s|no|2026-01-01T00:00:00Z|sha256:0123|box:1" ;;
   start) echo "docker start $2" >> "$FAKE_LOG"; touch "$FAKE_UP" ;;
   stop) echo "docker stop $4" >> "$FAKE_LOG"; rm -f "$FAKE_UP" ;;
 esac

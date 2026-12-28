@@ -85,8 +85,8 @@ major working; a major changes the shared state or what a command means.
 | nothing installed | `deps register`: one line on stderr, exit 0. Anything else: exit 3 and `coworker/bin/coworker install` |
 
 The installed commands check from their side too: `vms run`, `claim`, `release`, `lock`, `downloads
-fetch`, `claim`, `release`, and `deps register`, `status` refuse (exit 3) a call that doesn't carry a
-protocol they serve. Looking (`list`, `env`, `check`, `hosts`, `install`) is anyone's.
+fetch`, `claim`, `release`, `vms create`, `update`, `baseline`, and `deps register`, `status` refuse
+(exit 3) a call that doesn't carry a protocol they serve. Looking (`list`, `env`, `check`, `hosts`, `install`) is anyone's.
 
 What the launcher reads of an install, `${COWORKER_HOME:-~/coworker}`, its `bin/<command>` and its
 `PROTOCOL`, stays the same in every version, so any launcher can talk to any install.
@@ -94,6 +94,15 @@ What the launcher reads of an install, `${COWORKER_HOME:-~/coworker}`, its `bin/
 **Moving to a new protocol.** All the machine's projects move together, with the install, and
 nothing changes the install by itself: the machine's owner bumps each project's submodule, then runs
 `coworker/bin/coworker install --change` once. A project that was missed gets exit 3 and what to do.
+
+**Protocol 5.0** is a major because it changes what a command means: `vms run` puts a shared VM's
+disk back to its baseline before it starts the VM ([A VM's baseline](#a-vms-baseline)), so what a
+run leaves in the guest no longer reaches the next run, and `vms update` works from that baseline.
+A VM that one project's `--keep-vm` left running is stopped and restored by another project's run.
+It adds `vms baseline` and `vms run --keep-state`. Every project's coworker submodule moves to 5.0
+with the install: a project still at 4.x gets exit 3 from its calls (the handshake above) until its
+submodule is bumped, and a 5.0 project gets the same from a 4.x install. Before moving, a project
+checks that its runs copy their evidence out of the guest before they end.
 
 **Exit 3** always means "waiting on a human", with the command to run. The commands' other codes:
 1 and 2 for errors, 65, 69 and 75 for VMs ([The command](#the-command)).
@@ -121,6 +130,7 @@ automated.
 | Claiming a VM or download, `vms run` under the lock | automated |
 | Downloading a missing ISO | automated (claimed, and removed with its last claim) |
 | Creating a VM | **asked**: hours and big disks, and the VM is shared |
+| Saving a VM's baseline by hand (`vms baseline VM -- COMMAND`) | **asked**: every project's runs start from it |
 | A protocol mismatch | **asked** |
 
 **Unattended (CI).** With `COWORKER_UNATTENDED=1`, set explicitly (never inferred from `CI`), every
@@ -198,6 +208,8 @@ project's own folders; this is for the shared ones.
 | `<vm>/` | the VM's folder: its disks, its `README.md` and its `vm.env` |
 | `<vm>/README.md` | what the VM is, how it was built, how to rebuild it, and what it keeps for everyone |
 | `<vm>/vm.env` | how a project reaches it (below) |
+| `<vm>/baseline/` | the copy of its disk that every run starts from ([A VM's baseline](#a-vms-baseline)) |
+| `<vm>/left-running` | the project whose `--keep-vm` left the VM running, written under the lock |
 | `<vm>.<project>` | an empty file: that project needs the VM (a *claim*) |
 | `<vm>.lock` | held while a project uses the VM; while held, it names the holder |
 
@@ -226,7 +238,7 @@ ones, and a rebuild keeps them.
 
 ### The command
 
-    vms run     VM DIR [--keep-vm] [--no-wait] -- COMMAND [ARG...]
+    vms run     VM DIR [--keep-vm] [--keep-state] [--no-wait] -- COMMAND [ARG...]
     vms claim   VM PROJECT
     vms release VM PROJECT
     vms lock    VM PROJECT [--no-wait] -- COMMAND [ARG...]
@@ -234,6 +246,7 @@ ones, and a rebuild keeps them.
     vms list
     vms create  VM [--yes]
     vms update  VM
+    vms baseline VM [--yes] -- COMMAND [ARG...]
 
 - **`run`** is the one call a project's script makes: `DIR` is the project's checkout. It
   1. claims the VM for the project (named after its checkout directory) with what the project needs of the VM
@@ -242,8 +255,12 @@ ones, and a rebuild keeps them.
   3. checks that the host has what using the VM takes (exit **1**: `deps install`); the project's
      other needs are only mentioned;
   4. takes the lock (waiting for another project's run; `--no-wait`: exit **75**);
-  5. starts the VM's container if it's down, waits for SSH (`COWORKER_VM_BOOT_WAIT`, 900 s), and
-     checks the guest against the merged needs (exit **69** if it falls short);
+  5. if the VM's container is down, restores the VM's [baseline](#a-vms-baseline) (unless
+     `--keep-state`; exit **69**, the VM not started, if it can't be restored) and starts it. A VM
+     that another project's `--keep-vm` left running is stopped first, so that this run starts
+     from the baseline too; one this project left running is used as it is. Then it waits
+     for SSH (`COWORKER_VM_BOOT_WAIT`, 900 s), and checks the guest against the merged needs (exit
+     **69** if it falls short);
   6. runs `COMMAND` with `COWORKER_VM_LOCKED=<vm>` and every `vms env` setting exported;
   7. stops the VM if this run started it, pass or fail (or Ctrl-C), unless `--keep-vm`.
 
@@ -254,7 +271,8 @@ ones, and a rebuild keeps them.
 - **`claim`** records that a project needs the VM. A script can run it each time: it's idempotent.
 - **`release`** removes a project's claim. It never deletes a VM: with the last claim gone it says
   so, and the machine's owner decides.
-- **`lock`** runs a command holding the VM's lock. A second project's run waits, after saying whose
+- **`lock`** runs a command holding the VM's lock, and nothing more: it neither starts the VM nor
+  restores its baseline (`run` does both). A second project's run waits, after saying whose
   run it waits for (`--no-wait`: exits 75 instead). `COMMAND` sees `COWORKER_VM_LOCKED=<vm>`, so a
   script can re-run itself under it:
 
@@ -269,14 +287,24 @@ Rules:
 
 - **One project at a time.** Hold the lock for the whole use, from starting the VM to the last file
   copied back. The projects share its ports, its desktop and its signed-in session.
-- **Leave it as you found it.** A setting changed for a run (the screen's size, say) is put back or
-  not saved. A project's files go in folders named after the project (on Windows,
-  `C:\Users\Public\<project>-…`). What a project installs, it uninstalls, unless the VM's
-  `README.md` lists it as kept for everyone.
+- **Every run starts from the baseline, so copy out what you want to keep.** `vms run` puts the
+  VM's disk back to its [baseline](#a-vms-baseline) before it starts the stopped VM: what the run
+  before left in the guest is gone, whether it passed, failed or was killed. A run's evidence (logs,
+  screen captures, crash dumps, built files) is copied to the host before the run ends; nothing in
+  the guest outlives the VM's next start.
+- **Leave it as you found it.** It still holds: a VM a project left running (`--keep-vm`) isn't
+  restored for that project's next run, and a VM with no baseline never is. A setting changed for a run (the
+  screen's size, say) is put back or not saved. A project's files go in folders named after the
+  project (on Windows, `C:\Users\Public\<project>-…`). What a project installs, it uninstalls,
+  unless the VM's `README.md` lists it as kept for everyone (those are in the baseline).
 - **A run that starts the VM stops it.** `vms run` starts the VM if it isn't running, and then
   stops it when the run ends, pass or fail, still holding the lock: an idle VM holds its memory for
-  nothing. A run that found it running leaves it running. `--keep-vm` keeps it running (for runs back
-  to back); a VM left running that way is that project's to stop.
+  nothing. `--keep-vm` keeps it running, for that project's runs back to back: the project is
+  noted in `<vm>/left-running`, its own later runs find the VM running and leave it running, and
+  the VM is that project's to stop. Another project's run doesn't wait for that: it stops the VM,
+  restores the baseline and starts it, and stops it at its end like any VM it started. (A VM with
+  no baseline, found running, is used and left running by any project's run, as before protocol
+  5.0.)
 - **Needs are merged, and a clash stops the run.** Each project says what it needs of a VM in its
   own `deps.json`; `vms run` combines them all and refuses (65, 69, 1) rather than run on a VM some
   project can't use. The agent working at the time sorts it out: in coworker, the project, the VM or
@@ -293,6 +321,139 @@ Maintenance:
   goes with the process that holds it. The file's text is only the last holder's name.
 - **Adding a VM:** its folder in `vms/`, with `README.md` and `vm.env` (and, if a container runs
   it, the container named `coworker-<vm>`); then each project that needs it claims it.
+
+### A VM's baseline
+
+A VM's **baseline** is a copy of its disk as every run is to find it (protocol 5.0): the operating
+system, updated, with the third-party tools the projects' runs use (Git for Windows, the pinned
+Python, and the like) installed. It's kept in `<vm>/baseline/`: a copy of each file of `<vm>/storage/`
+that the VM's recipe names (`BASELINE` in `recipe.env`; for `win10`, `data.img`, the disk, and
+`windows.vars`, the UEFI variables), and `saved`, which says when it was saved and by what.
+
+- **Saved** from the stopped VM, under its lock, by `vms create` and `vms update` when they finish,
+  and by `vms baseline VM -- COMMAND` (below), the only save by hand. That last is a human's call,
+  as `create` is: without `--yes` it says what it would replace and for which projects, and exits
+  3 (`COWORKER_UNATTENDED=1` counts as yes). There is no saving a stopped VM as someone left it: a
+  disk is saved only at the end of a step that `vms` started from the baseline and stopped itself
+  (`vms baseline VM --yes` with no `COMMAND` is refused, exit 2). Every save refuses a VM that is
+  running (the copy would be of a disk in use), and one with no recipe to name the files. No save
+  takes a disk the guest didn't close: a save needs proof of a clean end. Before it, `vms` reads
+  the container's log since its last start (`docker logs --since` its `StartedAt`), which must
+  show the image's line for a stop that finished (the recipe's `SHUTDOWN_CLEAN`; for `win10`,
+  `Shutdown completed!`) and none of its lines for a forced end (`SHUTDOWN_FORCED`: `is still
+  running, sending SIGTERM` or `Forcefully terminating`; the image prints `Shutdown completed!`
+  after a forced end too, so that line alone proves nothing). Anything else refuses the save (exit
+  1, the last baseline kept): a container that was killed or lost power (no line at all), a QEMU
+  that ended by itself (`QEMU exited unexpectedly!`), a log docker won't give, a container never
+  started since it was made, and a recipe that names `BASELINE` without those words. So a guest
+  shut down from inside Windows can't be saved either: the image logs a finished stop only when it
+  was asked to stop, and `vms` always stops the VM itself before a save (`create`, `update` and
+  `baseline` do). After a refusal the step is run again, and the refusal names it: `vms update`,
+  the same `vms baseline VM --yes -- COMMAND`, or after a `create`, `vms baseline VM --yes --
+  true`, which starts the VM and stops it once more and saves it. The words are one image's, so the recipe names it (`SHUTDOWN_READ_FROM`, the digest of the
+  image they were read from), and a save is refused when the container runs another: one made
+  before the recipe's pin moved, or by hand. The container's exit code isn't read: the image ends
+  a clean stop with 143, the signal's code, as it does a forced one. A new baseline replaces the last one
+  whole, or not at all.
+- **Saved by hand, and a tool added for everyone, in one step:** `vms baseline VM --yes -- COMMAND
+  [ARG...]`. `COMMAND` is what makes the guest as every run is to find it; `true` changes nothing,
+  for the first baseline of a VM that is so already. Under
+  one hold of the lock it restores the baseline (a VM with none yet is used as it is), starts the
+  VM and waits for SSH, runs `COMMAND` as `vms run` runs one (`COWORKER_VM_LOCKED` and every `vms
+  env` setting exported), stops the VM, and saves the result as the baseline. It saves only if
+  `COMMAND` exited 0 and the stop is proven clean; otherwise nothing is saved, the exit is
+  `COMMAND`'s (or the save's), and the next run restores the baseline as it was. `COMMAND` reads
+  what `vms` was given to read (a pipe, a file, the terminal). `COMMAND` has a
+  deadline, since it runs holding the lock that every project's runs wait for:
+  `COWORKER_VM_COMMAND_WAIT` seconds (3600 unless set). A `COMMAND` still running then (an
+  installer waiting for an answer no one gives) is ended with what it started (`timeout`: TERM, and
+  KILL 30 s later for `COMMAND`; then whatever is left of `COMMAND`'s process group is killed, as
+  it is whenever `COMMAND` ends, so nothing it started outlives it), the VM is stopped, nothing is
+  saved, and the exit is **124**. That is also the exit of a `COMMAND` that exits 124 by itself
+  before the deadline: the message tells them apart (`hadn't finished after N s` for the deadline,
+  `exited 124` for the other). Run in the foreground of a terminal (whatever `vms`' own input is: `COMMAND` may ask on
+  `/dev/tty`), `COMMAND` stays in the terminal's foreground process group so that it can read it,
+  and only `COMMAND` itself is ended: what it started there is left
+  running, for the person at the terminal to end (Ctrl-C reaches it). Nothing left behind, there
+  or in a session of its own, can keep the VM's lock: `COMMAND` isn't given it. Until a start
+  restores it, what `COMMAND` did is still on the stopped disk: a run that says `--keep-state`
+  starts on it (a save by hand doesn't take it: it restores first). What would refuse
+  the save anyway (a running VM, a restart policy, a recipe without its words, a container of
+  another image; and for a VM with no baseline yet, a file of the baseline missing from `storage/`
+  or a filesystem without reflinks, found by a throwaway copy) is looked at before the VM is
+  started, so `COMMAND`'s work isn't done for nothing.
+  No run comes in between the install and the save, since both are under the one lock. For
+  example, a script that copies an installer to the guest and runs it there, with the VM's own
+  `scp.sh` and `ssh.sh`:
+
+      #!/bin/sh
+      # install-python.sh, run as: coworker/bin/vms baseline win10 --yes -- ./install-python.sh
+      set -eu
+      exe=python-3.13.1-amd64.exe
+      "$VM_HOME/scp.sh" "$exe" "$VM_SSH_USER@127.0.0.1:C:/coworker/"
+      "$VM_HOME/ssh.sh" "\$p = Start-Process -Wait -PassThru C:\\coworker\\$exe -ArgumentList '/quiet','InstallAllUsers=1'
+                         Remove-Item C:\\coworker\\$exe
+                         exit \$p.ExitCode"
+      "$VM_HOME/ssh.sh" "& 'C:\\Program Files\\Python313\\python.exe' --version"
+
+  The guest's SSH shell is PowerShell, which starts a graphical installer and comes straight back:
+  `Start-Process -Wait -PassThru` waits for it and gives its exit code, which the script passes on
+  so that a failed install saves nothing. The tool is checked by its full path, since a session's
+  `PATH` is the one it began with, and the uploaded installer is removed so it isn't saved too.
+  The VM's own `README.md` lists what its baseline holds for everyone, so add the tool there too.
+- **Restored** by `vms run` before it starts a stopped VM, under the lock it holds: at the start of
+  a run rather than its end, so a run that crashed or was killed never leaves its state for the
+  next. It's said in the run's output (`win10: restored to its baseline of <when>`). `vms update`
+  restores it too before it starts the VM, and saves the next baseline only from that: an update
+  is made on the baseline, so it never saves what a run left.
+- **The first baseline is made by hand.** `vms update` saves a baseline only for a VM that already
+  has one. For a VM without (one built before protocol 5.0, or whose save failed), it updates the
+  VM as it finds it, saves nothing, and says to run `vms baseline VM --yes -- COMMAND`: that disk
+  holds whatever the runs before left, and only a human can say what makes the guest clean of it
+  and gives it the tools everyone needs (`COMMAND`; `true` if it is so already). (`vms create` does save one: a newly installed guest has had no runs.)
+- **Not restored** for the project that left the VM running: a run that finds the VM running,
+  left so by its own project's `--keep-vm` (`<vm>/left-running` says whose), starts on the state
+  the VM is in, and says so; that is what `--keep-vm` is for. **Every other run starts from the
+  baseline:** a VM that another project left running, or that is running with no project's
+  `--keep-vm` behind it (started by hand), is stopped (`docker stop -t 120`; exit 69 if it won't
+  stop), restored and started, and the run says whose VM it stopped. So no project's run starts on
+  what another project left, and a project that leaves the VM running loses the guest's state to the
+  next project's run: what it wants to keep is copied out, as at the end of any run. With
+  `--keep-state` a run takes the running VM as it is, whoever left it; the note of who left it
+  running goes then (its state is no longer only theirs), so the run after starts from the
+  baseline, unless this run says `--keep-vm` too and so makes the VM its own project's. The note
+  goes as well whenever `vms` starts the container (`run`, `update`, `create`). `vms baseline` refuses a
+  running VM (exit 1, naming who left it running), and so does `vms update` of a VM that has a
+  baseline, rather than save a project's state as everyone's: stop it first. A VM with no baseline (none saved yet, or a recipe that names no
+  `BASELINE`, or no recipe or container) is updated as it is found, running or not, and left as it
+  was found: nothing of it is saved.
+- **`--keep-state`** starts the stopped VM as it was left, without restoring (to look at what a
+  failed run left, or to carry state from one run to the next). It's that run's choice only: the
+  next run restores as usual unless it says `--keep-state` too.
+- **Restarts inside a run** are the run's own (a script may restart Windows as often as it likes):
+  the baseline is restored only when `vms` starts a stopped VM.
+- **A restore that fails** (a full disk, say) stops the run with exit 69 before the VM is started,
+  and no file of the disk is replaced until every one is copied, so no run sees a disk that is part
+  old, part new. Until a restore has finished, the next start restores again, `--keep-state` or not.
+- **The container is started only through `vms`** (`vms run`, `vms update`), never by `docker
+  start`, a compose file or a restart policy: `vms` copies the disk of a stopped VM under its lock,
+  and a start from outside is the one thing the lock doesn't hold off. `vms` refuses to copy when
+  the container has a restart policy (exit 69, with `docker update --restart=no`), and it looks at
+  the container again around the copies: one started meanwhile stops the run or the save (exit 69),
+  a save keeps the last baseline, and a VM started while its files were being put back isn't used:
+  the next run stops it and restores it again, whoever's it is and `--keep-state` or not.
+- **A copy is a reflink** (`cp --reflink=always`): instant, and it costs only the blocks that change
+  afterwards, so a 64 GB disk's baseline takes no time and, at first, no space. It needs a
+  filesystem that has reflinks under `$COWORKER_HOME/vms` (XFS made with `reflink=1`, Btrfs; `xfs_info`
+  says). Where there are none, saving and restoring are refused, with the reason, and there is no
+  copying in full instead: a baseline is meant to be cheap, so it fails where it can't be rather
+  than copy 20 GB at every run. There `create` builds the VM and then exits 1, saying it has no
+  baseline, and `vms baseline` exits 1 before it starts the VM; a VM with no baseline is started as it was left, as before
+  protocol 5.0 (each run says so), and `update` updates it as it finds it, saves nothing and exits
+  0. A VM that has a baseline and is moved to such a filesystem isn't started by `vms` at all (exit
+  69 at the restore) until its `baseline/` is removed.
+- **What it costs:** the blocks a run changes, until the next restore gives them back; and after
+  `update` or `baseline`, whatever changed since the last baseline.
 
 ## Dependencies
 
@@ -421,14 +582,15 @@ the build, one `pin`, the smallest `updated_within_days`; the host needs as at t
 
 A shared VM that coworker can build has a **recipe** in this repository, `vms/<vm>/`, installed as
 `$COWORKER_HOME/recipes/<vm>/` (protocol 4.1). A recipe is everything the VM is made from, pinned:
-`recipe.env` (the image by its digest, the Windows version, size, account and ports, and the
-OpenSSH zip by its SHA-256), `oem/` (what runs at the end of setup), `settings.ps1` (the Windows
+`recipe.env` (the image by its digest, the Windows version, size, account and ports, the
+OpenSSH zip by its SHA-256, and the files its [baseline](#a-vms-baseline) holds), `oem/` (what runs at the end of setup), `settings.ps1` (the Windows
 settings the guest is to have, below), `update.ps1`, and the helpers
 copied into the VM's folder (`ssh.sh`, `scp.sh`, `shot.sh`, `keys.sh`). A change to a recipe is a
 change to every project's test machine: the machine's owner's call, through a PR here.
 
     vms create VM [--yes]
     vms update VM
+    vms baseline VM [--yes] -- COMMAND [ARG...]     (A VM's baseline, above)
 
 - **`create`** builds the VM from its recipe, replacing the one in `vms/<vm>/`, under the VM's
   lock. Without `--yes` it says what it would replace and for which projects, and exits 3: it's a
@@ -436,10 +598,17 @@ change to every project's test machine: the machine's owner's call, through a PR
   `vm_key` (or makes them), checks the OpenSSH zip, writes `vm.env`, keeps the old disk as
   `storage-<date>-old` (delete it once the new VM works), starts the container and waits for SSH
   (`COWORKER_VM_INSTALL_WAIT`, 2 h). It then writes `known_hosts` from the host keys the guest says
-  it has, as they answer on the port, runs `update`, notes the build in `history`, and stops the VM.
+  it has, as they answer on the port, runs `update`, notes the build in `history`, stops the VM and
+  saves its [baseline](#a-vms-baseline) (the old one goes with the old disk, into
+  `storage-<date>-old`). A new VM has only what the recipe installs: the tools the projects' runs
+  use are installed next, and saved, with `vms baseline VM --yes -- COMMAND`.
   The VM's own files that aren't in the recipe (a project's helper scripts, its `README.md`) stay.
-- **`update`** brings the guest up to date, under the VM's lock: it starts the VM if it's down (and
-  stops it after). It first makes the recipe's settings (`settings.ps1`, as SYSTEM through a
+- **`update`** brings the guest up to date, under the VM's lock: it restores the VM's baseline,
+  starts it, and when the update is done stops it and saves the result as the next baseline (such
+  a VM found running is refused, exit 1: stop it first). A VM with no baseline yet is updated as
+  it is found, started and stopped only if it was down, and nothing is saved: the first baseline
+  is `vms baseline VM --yes -- COMMAND`'s, a human's. If that baseline can't be saved, `<vm>/updated`
+  is put back to what it said, since runs go on from the baseline before the update. It first makes the recipe's settings (`settings.ps1`, as SYSTEM through a
   scheduled task; [below](#what-win10-is-set-to)) and restarts the guest when one of them is read
   only as Windows starts, so an existing VM is brought to what a new one has. When the recipe pins a last cumulative update (`LCU_URL`, `LCU_SHA256`,
   `LCU_BUILD`) and the guest is older, it fetches it (kept in `<vm>/updates/`), installs it with
