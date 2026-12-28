@@ -400,6 +400,7 @@ can_copy_storage() { # 1 unless each of the baseline's files is in storage/ and 
                      # made beside baseline/: a throwaway one, of the stopped VM. A VM with a baseline has
                      # shown both by its restore; one with none yet would show neither until its first
                      # save, after COMMAND's work
+    rm -f "$VM_HOME/.reflink-probe"                   # one a killed vms left: a copy of the disk, holding its old blocks
     for f in $BASELINE; do
         [ -f "$VM_HOME/storage/$f" ] || { echo "vms: $VM: no $VM_HOME/storage/$f to save" >&2; return 1; }
     done

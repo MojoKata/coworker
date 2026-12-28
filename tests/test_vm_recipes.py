@@ -792,7 +792,9 @@ class Recipes(Case):
         self.assertFalse((self.tmp / "found").exists())                    # COMMAND's work isn't done for nothing
         (self.vm / "storage" / "windows.vars").rename(self.vm / "storage" / "elsewhere")
         Path(self.env["FAKE_LOG"]).write_text("")
+        (self.vm / ".reflink-probe").write_text("a copy of the disk that a killed vms left\n")   # it goes, whatever comes next
         res = self.vms("baseline", "win10", "--yes", *self.tools(), rc=1)  # a file of the baseline that isn't there
+        self.assertFalse((self.vm / ".reflink-probe").exists())
         self.assertIn(f"no {self.vm}/storage/windows.vars to save", res.stderr)
         self.assertNotIn("docker start", self.log())
         self.assertNotIn("cp --reflink", self.log())
