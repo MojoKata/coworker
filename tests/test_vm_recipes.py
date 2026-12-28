@@ -1,6 +1,8 @@
 """VM recipes (README.md, "VM recipes"): vms create builds a VM from $COWORKER_HOME/recipes/<vm>, vms
 update runs Windows Update until nothing is left, and a project can need the VM updated within so
-many days. Against stand-ins for docker, ssh, scp and ssh-keyscan, as the other VM tests are."""
+many days. And a VM's baseline (README.md, "A VM's baseline"): saved by vms create, vms update and vms
+baseline, restored by vms run before it starts a stopped VM. Against stand-ins for docker, ssh, scp,
+ssh-keyscan and cp (the reflink copy), as the other VM tests are."""
 
 import datetime
 import hashlib
@@ -20,7 +22,9 @@ DOCKER = """#!/bin/sh
 echo "docker $*" >> "$FAKE_LOG"
 case $1 in
   inspect) [ -f "$FAKE_UP" ] && echo true || { [ -f "$FAKE_EXISTS" ] || exit 1; echo false; } ;;
-  start|run) touch "$FAKE_UP" "$FAKE_EXISTS" ;;
+  run) touch "$FAKE_UP" "$FAKE_EXISTS"            # a new container installs a disk into what's mounted as /storage
+    for a; do case $a in *:/storage) echo "a new disk" > "${a%:/storage}/data.img"; echo "its variables" > "${a%:/storage}/windows.vars" ;; esac; done ;;
+  start) [ -z "${FAKE_NO_START:-}" ] || exit 1; touch "$FAKE_UP" "$FAKE_EXISTS" ;;
   stop) rm -f "$FAKE_UP" ;;
   rm) rm -f "$FAKE_EXISTS" ;;
 esac
@@ -44,6 +48,7 @@ case $last in
   *SSH_CONNECTION*) printf '%s\\r\\n' "${FAKE_FROM-172.17.0.1 51234 172.30.0.2 22}" | cut -d' ' -f1 ;;
   *Get-Content*settings.result*) echo "${FAKE_SETTINGS:-DONE reboot=0 changed=none}" ;;
   *-Command\ -) cat > /dev/null; printf '%s\\r\\n' "$FAKE_GUEST" ;;
+  *"schtasks /run /tn coworker-update"*) [ -z "${FAKE_DISK:-}" ] || echo "updated" >> "$FAKE_DISK" ;;   # an update changes the disk
   *) ;;
 esac
 """
@@ -54,6 +59,17 @@ echo "[127.0.0.1]:2222 ssh-rsa AAAAnotnamedbytheguest"
 SCP = """#!/bin/sh
 echo "scp $*" >> "$FAKE_LOG"
 """
+# cp --reflink=always --preserve=... FROM TO (or --sparse=always, the full copy): a plain copy, unless
+# the filesystem is to have no reflink (FAKE_NO_REFLINK) or FROM is the file whose copy is to fail
+# part way (FAKE_CP_FAIL, a part of its path)
+CP = """#!/bin/sh
+echo "cp $*" >> "$FAKE_LOG"
+if [ "$1" = --reflink=always ] && [ -n "${FAKE_NO_REFLINK:-}" ]; then
+  : > "$4"; echo "cp: failed to clone '$4' from '$3': Operation not supported" >&2; exit 1
+fi
+case $3 in *"${FAKE_CP_FAIL:-//}"*) echo "half of it" > "$4"; echo "cp: error writing '$4': No space left on device" >&2; exit 1 ;; esac
+exec cp "$3" "$4"
+"""
 
 
 @unittest.skipUnless(shutil.which("flock") and shutil.which("ssh-keygen"), "needs flock and ssh-keygen")
@@ -61,11 +77,12 @@ class Recipes(Case):
     def setUp(self):
         super().setUp()
         stubs = self.tmp / "stubs"
-        for name, text in (("docker", DOCKER), ("ssh", SSH), ("ssh-keyscan", KEYSCAN), ("scp", SCP)):
+        for name, text in (("docker", DOCKER), ("ssh", SSH), ("ssh-keyscan", KEYSCAN), ("scp", SCP), ("fake-cp", CP)):
             (stubs / name).write_text(text)
             (stubs / name).chmod(0o755)
         self.env.update(COWORKER_SSH=str(stubs / "ssh"), COWORKER_SCP=str(stubs / "scp"),
-                        COWORKER_SSH_KEYSCAN=str(stubs / "ssh-keyscan"), FAKE_UP=str(self.tmp / "up"),
+                        COWORKER_SSH_KEYSCAN=str(stubs / "ssh-keyscan"), COWORKER_CP=str(stubs / "fake-cp"),
+                        FAKE_UP=str(self.tmp / "up"),
                         FAKE_EXISTS=str(self.tmp / "exists"), FAKE_RESULTS=str(self.tmp / "results"), FAKE_BUILDS=str(self.tmp / "builds"),
                         FAKE_MSU="DONE exit=3010",
                         FAKE_GUEST="10.0.19045.6456|22H2|Windows 10 Pro", COWORKER_VM_POLL="0.05", COWORKER_VM_UPDATE_WAIT="5",
@@ -291,6 +308,231 @@ class Recipes(Case):
         for bad in (0, "7", 1.5, True):
             d = self.project("one", {"vms": {"win10": {"os": {**WIN, "updated_within_days": bad}}}})
             self.deps("check", "--no-network", d, rc=2)
+
+    # -- a VM's baseline ------------------------------------------------------------------------
+
+    def disk(self, where="storage"):
+        return (self.vm / where / "data.img").read_text()
+
+    def use(self, *opts, cmd=None, rc=0, **env):
+        """A project's run on win10: COMMAND writes the disk it found into "seen", then leaves its own mark on it."""
+        d = self.project("one", {"vms": {"win10": {"os": WIN}}})
+        cmd = cmd or ["sh", "-c", f'cat "$VM_HOME/storage/data.img" > {self.tmp}/seen; echo "left by a run" >> "$VM_HOME/storage/data.img"']
+        return self.vms("run", "win10", d, *opts, "--", *cmd, rc=rc, **env)
+
+    def test_create_saves_the_baseline_and_keeps_the_old_one_with_the_old_disk(self):
+        (self.vm / "storage").mkdir(parents=True)
+        (self.vm / "storage" / "data.img").write_text("the old disk")
+        (self.vm / "baseline").mkdir()
+        (self.vm / "baseline" / "data.img").write_text("the old baseline")
+        (self.vm / "baseline" / "saved").write_text("2026-01-01 00:00 UTC  by vms create\n")
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        out = self.vms("create", "win10", "--yes", rc=0, FAKE_DISK=str(self.vm / "storage" / "data.img")).stdout
+        self.assertIn("win10: baseline saved (data.img windows.vars)", out)
+        self.assertEqual(self.disk("baseline"), "a new disk\nupdated\n")       # as create's update left it
+        self.assertEqual((self.vm / "baseline" / "windows.vars").read_text(), "its variables\n")
+        self.assertIn("by vms create", (self.vm / "baseline" / "saved").read_text())
+        self.assertEqual(sorted(p.name for p in (self.vm / "baseline").iterdir()), ["data.img", "saved", "windows.vars"])
+        old = [p for p in self.vm.iterdir() if p.name.endswith("-old")][0]
+        self.assertEqual((old / "baseline" / "data.img").read_text(), "the old baseline")
+        log = self.log()
+        self.assertIn(f"cp --reflink=always --preserve=mode,timestamps {self.vm}/storage/data.img", log)
+        self.assertLess(log.index("docker stop -t 120 coworker-win10"), log.index("cp --reflink=always"))   # saved from a stopped VM
+        self.assertIn("baseline saved by vms create", (self.vm / "history").read_text())
+
+    def test_update_starts_from_the_baseline_and_saves_the_next_one(self):
+        self.built()
+        with (self.vm / "storage" / "data.img").open("a") as f:
+            f.write("left by a run\n")
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        out = self.vms("update", "win10", rc=0, FAKE_DISK=str(self.vm / "storage" / "data.img")).stdout
+        self.assertIn("win10: restored to its baseline of", out)
+        self.assertEqual(self.disk("baseline"), "a new disk\nupdated\n")       # the update, and nothing a run left
+        self.assertIn("by vms update", (self.vm / "baseline" / "saved").read_text())
+        self.assertFalse(Path(self.env["FAKE_UP"]).exists())
+        self.use()
+        self.assertEqual((self.tmp / "seen").read_text(), "a new disk\nupdated\n")
+
+    def test_update_refuses_a_running_vm_whose_state_it_would_save(self):
+        self.built()
+        Path(self.env["FAKE_UP"]).touch()
+        res = self.vms("update", "win10", rc=1)
+        self.assertIn("win10 is running: vms update starts from its baseline", res.stderr)
+        self.assertNotIn("schtasks", self.log())
+        self.assertNotIn("cp ", self.log())
+        self.assertTrue(Path(self.env["FAKE_UP"]).exists())               # and it's left running
+
+    def test_an_update_whose_baseline_cant_be_saved_isnt_called_up_to_date(self):
+        self.built()
+        (self.vm / "updated").write_text("2026-01-01 10.0.19045.6456\n")
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        res = self.vms("update", "win10", rc=1, FAKE_CP_FAIL="storage/windows.vars", FAKE_DISK=str(self.vm / "storage" / "data.img"))
+        self.assertIn("the next run restores the one from before this update", res.stderr)
+        self.assertEqual((self.vm / "updated").read_text(), "2026-01-01 10.0.19045.6456\n")   # what a run will start from
+        self.assertEqual(self.disk("baseline"), "a new disk\n")
+        self.assertIn("by vms create", (self.vm / "baseline" / "saved").read_text())
+        self.assertFalse((self.vm / "baseline.new").exists())
+
+    def test_baseline_is_a_human_call(self):
+        self.built()
+        (self.vm / "storage" / "data.img").write_text("with the tools installed\n")
+        res = self.vms("baseline", "win10", rc=3)
+        self.assertIn("vms baseline win10 --yes", res.stderr)
+        self.assertEqual(self.disk("baseline"), "a new disk\n")
+        self.assertEqual(self.log(), "")
+
+    def test_baseline_saves_the_stopped_vms_disk_for_every_later_run(self):
+        self.built()
+        (self.vm / "storage" / "data.img").write_text("with the tools installed\n")
+        out = self.vms("baseline", "win10", "--yes", rc=0).stdout
+        self.assertIn("win10: baseline saved (data.img windows.vars)", out)
+        self.assertEqual(self.disk("baseline"), "with the tools installed\n")
+        self.assertIn("by vms baseline", (self.vm / "baseline" / "saved").read_text())
+        self.assertNotIn("docker start", self.log())
+        self.assertEqual((self.home / "vms" / "win10.lock").read_text(), "")
+        self.use()
+        self.use()
+        self.assertEqual((self.tmp / "seen").read_text(), "with the tools installed\n")
+        self.assertEqual(self.vms("baseline", "win10", rc=0, COWORKER_UNATTENDED="1").returncode, 0)
+
+    def test_baseline_refuses_a_running_vm_and_one_without_a_recipe(self):
+        self.built()
+        Path(self.env["FAKE_UP"]).touch()
+        res = self.vms("baseline", "win10", "--yes", rc=1)
+        self.assertIn("win10 is running: its baseline is saved from a stopped VM", res.stderr)
+        self.assertNotIn("cp ", self.log())
+        Path(self.env["FAKE_UP"]).unlink()
+        shutil.rmtree(self.home / "recipes" / "win10")
+        self.assertIn("no recipe says what its baseline holds", self.vms("baseline", "win10", "--yes", rc=1).stderr)
+        self.assertIn("no " + str(self.home / "vms" / "nosuch" / "vm.env"), self.vms("baseline", "nosuch", "--yes", rc=1).stderr)
+
+    def test_a_run_restores_the_baseline_before_it_starts_a_stopped_vm(self):
+        self.built()
+        (self.vm / "storage" / "data.img").write_text("what a killed run left\n")
+        (self.vm / "storage" / "windows.vars").write_text("its boot entry\n")
+        (self.vm / "storage" / "windows.mac").write_text("dockurr's own\n")
+        out = self.use().stdout
+        self.assertIn("win10: restored to its baseline of", out)
+        self.assertEqual((self.tmp / "seen").read_text(), "a new disk\n")
+        self.assertEqual((self.vm / "storage" / "windows.vars").read_text(), "its variables\n")
+        self.assertEqual((self.vm / "storage" / "windows.mac").read_text(), "dockurr's own\n")    # not the baseline's
+        log = self.log()
+        self.assertLess(log.index(f"cp --reflink=always --preserve=mode,timestamps {self.vm}/baseline/windows.vars"),
+                        log.index("docker start coworker-win10"))
+        self.assertEqual(self.disk(), "a new disk\nleft by a run\n")        # nothing is restored at a run's end
+        self.assertEqual(self.disk("baseline"), "a new disk\n")
+        self.use()                                                          # ... the next run's start does it
+        self.assertEqual((self.tmp / "seen").read_text(), "a new disk\n")
+        self.assertEqual(sorted(p.name for p in (self.vm / "storage").iterdir()),
+                         ["data.img", "vmctl.py", "windows.mac", "windows.vars"])
+
+    def test_a_running_vm_is_not_restored_under_whoever_left_it_running(self):
+        self.built()
+        self.use("--keep-vm")
+        Path(self.env["FAKE_LOG"]).write_text("")
+        out = self.use().stdout
+        self.assertIn("win10 is already running", out)
+        self.assertIn("not restored to its baseline", out)
+        self.assertEqual((self.tmp / "seen").read_text(), "a new disk\nleft by a run\n")
+        self.assertNotIn("cp ", self.log())
+        self.assertNotIn("docker start", self.log())
+        self.assertTrue(Path(self.env["FAKE_UP"]).exists())
+
+    def test_keep_state_starts_the_vm_as_it_was_left_and_the_next_run_restores(self):
+        self.built()
+        self.use()
+        Path(self.env["FAKE_LOG"]).write_text("")
+        out = self.use("--keep-state").stdout
+        self.assertIn("win10: not restored to its baseline (--keep-state)", out)
+        self.assertEqual((self.tmp / "seen").read_text(), "a new disk\nleft by a run\n")
+        self.assertNotIn("cp ", self.log())
+        self.assertIn("docker start coworker-win10", self.log())
+        self.use("--keep-vm", "--keep-state", "--no-wait")                 # the flags in any order
+        Path(self.env["FAKE_UP"]).unlink()
+        self.use()
+        self.assertEqual((self.tmp / "seen").read_text(), "a new disk\n")
+
+    def test_a_failed_restore_stops_the_run_before_the_vm_starts(self):
+        self.built()
+        self.use()
+        Path(self.env["FAKE_LOG"]).write_text("")
+        (self.tmp / "seen").unlink()
+        res = self.use(rc=69, FAKE_CP_FAIL="baseline/windows.vars")       # the disk copied, the variables not
+        self.assertIn("No space left on device", res.stderr)
+        self.assertIn("win10: its baseline couldn't be restored, so it isn't started", res.stderr)
+        self.assertNotIn("docker start", self.log())
+        self.assertFalse((self.tmp / "seen").exists())                    # COMMAND never ran
+        self.assertEqual(self.disk(), "a new disk\nleft by a run\n")        # no file of the pair was replaced
+        self.assertEqual(sorted(p.name for p in (self.vm / "storage").iterdir()), ["data.img", "vmctl.py", "windows.vars"])
+        self.assertEqual((self.home / "vms" / "win10.lock").read_text(), "")
+        self.assertIn("the last restore of its baseline didn't finish", self.vms("baseline", "win10", "--yes", rc=1).stderr)
+        out = self.use("--keep-state").stdout                              # an unfinished restore is finished first
+        self.assertIn("the last restore didn't finish: restoring it, --keep-state or not", out)
+        self.assertEqual((self.tmp / "seen").read_text(), "a new disk\n")
+        self.assertFalse((self.vm / "restoring").exists())
+
+    def test_a_vm_that_wont_start_after_its_restore_is_refused_as_before(self):
+        self.built()
+        res = self.use(rc=69, FAKE_NO_START="1")
+        self.assertIn("couldn't start coworker-win10", res.stderr)
+
+    def test_without_reflink_a_baseline_is_refused_not_copied_in_full(self):
+        self.built()
+        (self.vm / "storage" / "data.img").write_text("with the tools installed\n")
+        res = self.vms("baseline", "win10", "--yes", rc=1, FAKE_NO_REFLINK="1")
+        self.assertIn("couldn't copy", res.stderr)
+        self.assertIn("Operation not supported", res.stderr)
+        self.assertIn("COWORKER_VM_FULL_COPY=1 says to copy the whole disk", res.stderr)
+        self.assertEqual(self.disk("baseline"), "a new disk\n")              # the last one stays whole
+        self.assertFalse((self.vm / "baseline.new").exists())
+        self.assertNotIn("--sparse", self.log())
+        res = self.use(rc=69, FAKE_NO_REFLINK="1")                         # nor is one restored in full unasked
+        self.assertIn("COWORKER_VM_FULL_COPY=1", res.stderr)
+        self.assertNotIn("docker start", self.log())
+        self.assertEqual(sorted(p.name for p in (self.vm / "storage").iterdir()), ["data.img", "vmctl.py", "windows.vars"])
+
+    def test_without_reflink_a_full_copy_is_the_owners_to_ask_for(self):
+        self.built()
+        (self.vm / "storage" / "data.img").write_text("with the tools installed\n")
+        out = self.vms("baseline", "win10", "--yes", rc=0, FAKE_NO_REFLINK="1", COWORKER_VM_FULL_COPY="1").stdout
+        self.assertIn("copying it in full (COWORKER_VM_FULL_COPY=1)", out)
+        self.assertIn(f"cp --sparse=always --preserve=mode,timestamps {self.vm}/storage/data.img", self.log())
+        self.assertEqual(self.disk("baseline"), "with the tools installed\n")
+        self.use(FAKE_NO_REFLINK="1", COWORKER_VM_FULL_COPY="1")
+        self.use(FAKE_NO_REFLINK="1", COWORKER_VM_FULL_COPY="1")
+        self.assertEqual((self.tmp / "seen").read_text(), "with the tools installed\n")
+
+    def test_create_without_reflink_builds_the_vm_and_says_it_has_no_baseline(self):
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        res = self.vms("create", "win10", "--yes", rc=1, FAKE_NO_REFLINK="1")
+        self.assertIn("win10 is built, with no baseline", res.stderr)
+        self.assertFalse((self.vm / "baseline").exists())
+        out = self.use().stdout                                            # and its runs go on as they did
+        self.assertIn("win10 has no baseline (vms baseline win10): started as it was left", out)
+        self.use()
+        self.assertEqual((self.tmp / "seen").read_text(), "a new disk\nleft by a run\n")
+
+    def test_the_real_cp_takes_the_copys_flags(self):
+        """With the machine's own cp: a baseline where the tests' filesystem has reflink, the refusal where it hasn't."""
+        self.built()
+        probe = subprocess.run(["cp", "--reflink=always", str(self.vm / "vm.env"), str(self.tmp / "probe")], capture_output=True)
+        env = {k: v for k, v in self.env.items() if k != "COWORKER_CP"}
+        (self.vm / "storage" / "data.img").write_text("with the tools installed\n")
+        d = self.project("one", {"vms": {"win10": {"os": WIN}}})
+        run = ["sh", VMS, "run", "win10", d, "--", "sh", "-c", 'cat "$VM_HOME/storage/data.img"']
+        res = subprocess.run(["sh", VMS, "baseline", "win10", "--yes"], capture_output=True, text=True, timeout=60, env=env)
+        if probe.returncode == 0:
+            self.assertEqual(res.returncode, 0, res.stderr)
+            (self.vm / "storage" / "data.img").write_text("left by a run\n")
+            res = subprocess.run(run, capture_output=True, text=True, timeout=60, env=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("with the tools installed", res.stdout)
+        else:
+            self.assertEqual(res.returncode, 1, res.stdout)
+            self.assertIn("COWORKER_VM_FULL_COPY=1", res.stderr)
+            res = subprocess.run(run, capture_output=True, text=True, timeout=60, env={**env, "COWORKER_VM_FULL_COPY": "1"})
+            self.assertEqual(res.returncode, 0, res.stderr)                # the full copy, with the real cp
+            self.assertIn("a new disk", res.stdout)
 
 
 if __name__ == "__main__":
