@@ -95,6 +95,14 @@ What the launcher reads of an install, `${COWORKER_HOME:-~/coworker}`, its `bin/
 nothing changes the install by itself: the machine's owner bumps each project's submodule, then runs
 `coworker/bin/coworker install --change` once. A project that was missed gets exit 3 and what to do.
 
+**Protocol 5.0** is a major because it changes what a command means: `vms run` puts a shared VM's
+disk back to its baseline before it starts the VM ([A VM's baseline](#a-vms-baseline)), so what a
+run leaves in the guest no longer reaches the next run, and `vms update` works from that baseline.
+It adds `vms baseline` and `vms run --keep-state`. Every project's coworker submodule moves to 5.0
+with the install: a project still at 4.x gets exit 3 from its calls (the handshake above) until its
+submodule is bumped, and a 5.0 project gets the same from a 4.x install. Before moving, a project
+checks that its runs copy their evidence out of the guest before they end.
+
 **Exit 3** always means "waiting on a human", with the command to run. The commands' other codes:
 1 and 2 for errors, 65, 69 and 75 for VMs ([The command](#the-command)).
 
@@ -308,7 +316,7 @@ Maintenance:
 
 ### A VM's baseline
 
-A VM's **baseline** is a copy of its disk as every run is to find it (protocol 4.3): the operating
+A VM's **baseline** is a copy of its disk as every run is to find it (protocol 5.0): the operating
 system, updated, with the third-party tools the projects' runs use (Git for Windows, the pinned
 Python, and the like) installed. It's kept in `<vm>/baseline/`: a copy of each file of `<vm>/storage/`
 that the VM's recipe names (`BASELINE` in `recipe.env`; for `win10`, `data.img`, the disk, and
@@ -357,7 +365,7 @@ that the VM's recipe names (`BASELINE` in `recipe.env`; for `win10`, `data.img`,
   says). Where there are none, saving and restoring are refused, with the reason, rather than
   20 GB copied unasked at every run: `create` and `update` still do their work and then exit 1,
   saying the VM has no baseline, and a VM with no baseline is started as it was left, as before
-  protocol 4.3 (each run says so). The machine's owner can ask for full copies instead by setting
+  protocol 5.0 (each run says so). The machine's owner can ask for full copies instead by setting
   `COWORKER_VM_FULL_COPY=1` for the saves and the runs (in the environment the projects' scripts
   run in): each save and each run's start then copies the whole disk.
 - **What it costs:** the blocks a run changes, until the next restore gives them back; and after

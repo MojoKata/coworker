@@ -470,6 +470,18 @@ class Recipes(Case):
         self.assertEqual(sorted(p.name for p in (self.vm / "storage").iterdir()),
                          ["data.img", "vmctl.py", "windows.mac", "windows.vars"])
 
+    def test_restoring_is_protocol_5_and_a_project_still_at_4_is_told_to_move(self):
+        self.assertEqual((ROOT / "PROTOCOL").read_text().strip().split(".")[0], "5")   # a major: what vms run means changed
+        self.built()
+        self.use()
+        Path(self.env["FAKE_LOG"]).write_text("")
+        (self.tmp / "seen").unlink()
+        res = self.use(rc=3, COWORKER_CLIENT_PROTOCOL="4.2")
+        self.assertIn("this project's coworker is protocol 4.2 and the installed one is 5.", res.stderr)
+        self.assertEqual(self.log(), "")                                    # nothing restored or started under it
+        self.assertFalse((self.tmp / "seen").exists())
+        self.assertEqual(self.disk(), "a new disk\nleft by a run\n")
+
     def test_a_running_vm_is_not_restored_under_whoever_left_it_running(self):
         self.built()
         self.use("--keep-vm")
