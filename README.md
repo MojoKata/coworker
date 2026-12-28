@@ -335,15 +335,20 @@ that the VM's recipe names (`BASELINE` in `recipe.env`; for `win10`, `data.img`,
 - **Restored** by `vms run` before it starts a stopped VM, under the lock it holds: at the start of
   a run rather than its end, so a run that crashed or was killed never leaves its state for the
   next. It's said in the run's output (`win10: restored to its baseline of <when>`). `vms update`
-  restores it too before it starts the VM, so an update is made on the baseline and never saves
-  what a run left.
+  restores it too before it starts the VM, and saves the next baseline only from that: an update
+  is made on the baseline, so it never saves what a run left.
+- **The first baseline is made by hand.** `vms update` saves a baseline only for a VM that already
+  has one. For a VM without (one built before protocol 5.0, or whose save failed), it updates the
+  VM as it finds it, saves nothing, and says to run `vms baseline VM --yes`: that disk holds
+  whatever the runs before left, and only a human can say the guest is clean of it and has the
+  tools everyone needs. (`vms create` does save one: a newly installed guest has had no runs.)
 - **Not restored** when the VM is already running: its disk is in use, and whoever left it running
   (`--keep-vm`, for runs back to back) meant the next run to find its state. The run says so and
   starts on the state the VM is in. For the same reason `vms baseline` refuses a running VM (exit
-  1), and so does `vms update` of a VM that has a baseline to keep (a container, and a recipe that
-  names `BASELINE`), rather than save a project's state as everyone's: stop it first. A VM whose
-  recipe names no `BASELINE`, or that has no recipe or no container, is updated as it is found,
-  running or not, and left as it was found: nothing of it is saved.
+  1), and so does `vms update` of a VM that has a baseline, rather than save a project's state as
+  everyone's: stop it first. A VM with no baseline (none saved yet, or a recipe that names no
+  `BASELINE`, or no recipe or container) is updated as it is found, running or not, and left as it
+  was found: nothing of it is saved.
 - **`--keep-state`** starts the stopped VM as it was left, without restoring (to look at what a
   failed run left, or to carry state from one run to the next). It's that run's choice only: the
   next run restores as usual unless it says `--keep-state` too.
@@ -521,8 +526,9 @@ change to every project's test machine: the machine's owner's call, through a PR
   The VM's own files that aren't in the recipe (a project's helper scripts, its `README.md`) stay.
 - **`update`** brings the guest up to date, under the VM's lock: it restores the VM's baseline,
   starts it, and when the update is done stops it and saves the result as the next baseline (such
-  a VM found running is refused, exit 1: stop it first; one whose recipe names no `BASELINE` is
-  updated as it is found, started and stopped only if it was down). If that baseline can't be saved, `<vm>/updated`
+  a VM found running is refused, exit 1: stop it first). A VM with no baseline yet is updated as
+  it is found, started and stopped only if it was down, and nothing is saved: the first baseline
+  is `vms baseline`'s, a human's. If that baseline can't be saved, `<vm>/updated`
   is put back to what it said, since runs go on from the baseline before the update. It first makes the recipe's settings (`settings.ps1`, as SYSTEM through a
   scheduled task; [below](#what-win10-is-set-to)) and restarts the guest when one of them is read
   only as Windows starts, so an existing VM is brought to what a new one has. When the recipe pins a last cumulative update (`LCU_URL`, `LCU_SHA256`,

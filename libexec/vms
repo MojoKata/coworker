@@ -277,11 +277,16 @@ save_baseline() { # save_baseline BY: the stopped VM's BASELINE files into basel
     echo "$VM: baseline saved ($BASELINE): vms run restores it before it starts the VM"
 }
 
+has_baseline() { # the VM has a baseline (B: its folder); one a save moved aside and didn't replace
+                 # (killed between its two renames) is put back first
+    B="$VM_HOME/baseline"
+    [ -d "$B" ] || [ ! -d "$B.old" ] || mv "$B.old" "$B" || return 1
+    [ -f "$B/saved" ]
+}
+
 restore_baseline() { # before a stopped VM is started: storage/'s files as baseline/ has them. 69 when it
                      # can't be done: the VM isn't started on a disk that is part old, part new
-    B="$VM_HOME/baseline"
-    [ -d "$B" ] || [ ! -d "$B.old" ] || mv "$B.old" "$B" || return 69      # a save that stopped between its two renames
-    if [ ! -f "$B/saved" ]; then
+    if ! has_baseline; then
         echo "$VM has no baseline (vms baseline $VM): started as it was left"
         return 0
     fi
@@ -600,11 +605,14 @@ update_locked() {
     [ -f "$RECIPES/$VM/recipe.env" ] && . "$RECIPES/$VM/recipe.env"
     eval "$(env_of "$VM")"
     export VM_HOME VM_OS VM_CONTAINER VM_SSH_HOST VM_SSH_PORT VM_SSH_USER VM_SSH_KEY VM_KNOWN_HOSTS
-    STARTED=0; KEEP=0; KEEPSTATE=0; P=coworker; STATE=""
+    STARTED=0; KEEP=0; KEEPSTATE=0; P=coworker; STATE=""; BASED=0
     if [ -n "$VM_CONTAINER" ]; then vm_state || return $?; fi
-    if [ -n "$VM_CONTAINER" ] && [ -n "${BASELINE:-}" ]; then
+    if [ -n "$VM_CONTAINER" ] && [ -n "${BASELINE:-}" ] && has_baseline; then
         # the update is made on the baseline and saved as the next one, so nothing a run left behind
-        # is saved with it: both take a stopped VM
+        # is saved with it: both take a stopped VM. With no baseline to start from, the update is
+        # made on the VM as it is found and nothing is saved: its disk holds whatever the runs before
+        # left, and the first baseline is a human's (vms baseline)
+        BASED=1
         if [ "$STATE" = running ]; then
             echo "vms: $VM is running: vms update starts from its baseline and saves the next one, and both take a stopped VM (docker stop -t 120 $VM_CONTAINER, once whoever left it running is done)" >&2
             return 1
@@ -623,16 +631,15 @@ update_locked() {
     [ "$rc" = 0 ] && { update_rounds || rc=$?; }
     stop_started
     [ "$rc" = 0 ] || return "$rc"
-    [ -n "$VM_CONTAINER" ] && [ -n "${BASELINE:-}" ] || return 0
+    if [ "$BASED" != 1 ]; then
+        [ -z "$VM_CONTAINER" ] || [ -z "${BASELINE:-}" ] || echo "$VM has no baseline, and vms update doesn't make the first one: it would save whatever the runs before left. Once the guest is as every run is to find it (their leftovers gone, the tools everyone needs installed) and stopped: vms baseline $VM --yes"
+        return 0
+    fi
     saved=0
     save_baseline "vms update" || saved=$?
-    if [ "$saved" != 0 ]; then
-        if [ -f "$VM_HOME/baseline/saved" ]; then       # the next run restores the baseline from before this update
-            if [ -n "$was" ]; then printf '%s\n' "$was" > "$VM_HOME/updated"; else rm -f "$VM_HOME/updated"; fi
-            echo "vms: $VM is updated, but its baseline isn't: the next run restores the one from before this update" >&2
-        else
-            echo "vms: $VM is updated, with no baseline: runs start it as it was left until one is saved (vms baseline $VM)" >&2
-        fi
+    if [ "$saved" != 0 ]; then                          # the next run restores the baseline from before this update
+        if [ -n "$was" ]; then printf '%s\n' "$was" > "$VM_HOME/updated"; else rm -f "$VM_HOME/updated"; fi
+        echo "vms: $VM is updated, but its baseline isn't: the next run restores the one from before this update" >&2
         return "$saved"
     fi
 }

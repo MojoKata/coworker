@@ -394,6 +394,30 @@ class Recipes(Case):
         self.assertIn("docker stop", self.log())
         self.assertNotIn("cp --reflink", self.log())
 
+    def test_update_never_saves_a_first_baseline(self):
+        self.built()
+        shutil.rmtree(self.vm / "baseline")                                # a VM from before it had one
+        (self.vm / "storage" / "data.img").write_text("a disk with the runs' leftovers\n")
+        for up in (False, True):                                           # found stopped, then found running
+            Path(self.env["FAKE_UP"]).touch() if up else None
+            Path(self.env["FAKE_LOG"]).write_text("")
+            Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+            out = self.vms("update", "win10", rc=0).stdout
+            self.assertIn("up to date, build 10.0.19045.6456", out)        # it does its work
+            self.assertIn("win10 has no baseline, and vms update doesn't make the first one", out)
+            self.assertIn("vms baseline win10 --yes", out)
+            self.assertNotIn("cp --reflink", self.log())
+            self.assertEqual([p.name for p in self.vm.iterdir() if p.name.startswith("baseline")], [])
+            self.assertEqual((self.vm / "updated").read_text().split()[0], str(datetime.date.today()))
+            self.assertEqual("docker start" in self.log(), not up)         # as it was found: started and stopped,
+            self.assertEqual(Path(self.env["FAKE_UP"]).exists(), up)       # or left running
+        Path(self.env["FAKE_UP"]).unlink()
+        self.assertEqual(self.disk(), "a disk with the runs' leftovers\n")
+        self.vms("baseline", "win10", "--yes", rc=0)                       # the first one is a human's
+        Path(self.env["FAKE_RESULTS"]).write_text("DONE installed=0 failed=0 reboot=0\n")
+        self.vms("update", "win10", rc=0, FAKE_DISK=str(self.vm / "storage" / "data.img"))
+        self.assertIn("by vms update", (self.vm / "baseline" / "saved").read_text())   # and update keeps it from then on
+
     def test_an_update_whose_baseline_cant_be_saved_isnt_called_up_to_date(self):
         self.built()
         (self.vm / "updated").write_text("2026-01-01 10.0.19045.6456\n")
