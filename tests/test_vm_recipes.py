@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 import sys
 import unittest
 from pathlib import Path
@@ -575,6 +576,60 @@ class Recipes(Case):
         self.assertFalse(Path(self.env["FAKE_UP"]).exists())
         self.assertEqual(self.disk("baseline"), "a new disk\n")
         self.assertNotIn(f"{self.vm}/storage/data.img {self.vm}/baseline.new", self.log())
+
+    def test_baseline_with_a_command_that_hangs_is_ended_at_its_deadline_and_saves_nothing(self):
+        self.built()
+        pid = self.tmp / "pid"
+        hang = ["--", "sh", "-c", f'echo "the tools" >> "$VM_HOME/storage/data.img"; sleep 300 & echo $! > {pid}; wait']
+        began = datetime.datetime.now()
+        res = self.vms("baseline", "win10", "--yes", *hang, rc=124, COWORKER_VM_COMMAND_WAIT="1")
+        self.assertLess((datetime.datetime.now() - began).total_seconds(), 30)
+        self.assertIn("sh hadn't finished after 1 s (COWORKER_VM_COMMAND_WAIT) and was ended: nothing is saved", res.stderr)
+        self.assertNotIn("exited", res.stderr)
+        self.assertFalse(Path(self.env["FAKE_UP"]).exists())               # vms stopped the VM
+        self.assertIn("docker stop -t 120 coworker-win10", self.log())
+        self.assertEqual(self.disk("baseline"), "a new disk\n")
+        self.assertEqual((self.home / "vms" / "win10.lock").read_text(), "")
+        self.assertFalse(Path(f"/proc/{pid.read_text().strip()}").exists())   # and what COMMAND started ended with it
+        self.use()
+        self.assertEqual((self.tmp / "seen").read_text(), "a new disk\n")
+
+    def test_a_signal_to_vms_ends_the_command_stops_the_vm_and_saves_nothing(self):
+        self.built()
+        pid = self.tmp / "pid"
+        hang = ["--", "sh", "-c", f'sleep 300 & echo $! > {pid}; wait']
+        proc = subprocess.Popen(["sh", VMS, "baseline", "win10", "--yes", *hang], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = datetime.datetime.now() + datetime.timedelta(seconds=30)
+        while not (pid.exists() and pid.read_text().strip()):
+            self.assertLess(datetime.datetime.now(), deadline, "COMMAND never started")
+            self.assertIsNone(proc.poll())
+            time.sleep(0.05)
+        proc.terminate()
+        out, err = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 130, out + err)
+        self.assertFalse(Path(f"/proc/{pid.read_text().strip()}").exists())
+        self.assertFalse(Path(self.env["FAKE_UP"]).exists())
+        self.assertEqual(self.disk("baseline"), "a new disk\n")
+        self.assertIn("by vms create", (self.vm / "baseline" / "saved").read_text())
+
+    def test_baseline_with_a_command_reads_what_vms_is_given_to_read(self):
+        self.built()
+        res = subprocess.run(["sh", VMS, "baseline", "win10", "--yes", "--", "sh", "-c", f"cat > {self.tmp}/read"], input="an answer\n",
+                             capture_output=True, text=True, timeout=60, env=self.env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((self.tmp / "read").read_text(), "an answer\n")
+
+    def test_a_command_that_exits_124_by_itself_is_a_command_that_failed_and_a_bad_deadline_is_refused(self):
+        self.built()
+        res = self.vms("baseline", "win10", "--yes", "--", "sh", "-c", "exit 124", rc=124)
+        self.assertIn("sh exited 124: nothing is saved", res.stderr)
+        self.assertNotIn("hadn't finished", res.stderr)
+        for bad in ("soon", "0", "1.5", "-3"):
+            Path(self.env["FAKE_LOG"]).write_text("")
+            res = self.vms("baseline", "win10", "--yes", *self.tools(), rc=2, COWORKER_VM_COMMAND_WAIT=bad)
+            self.assertIn("COWORKER_VM_COMMAND_WAIT is the seconds COMMAND may take", res.stderr)
+            self.assertEqual(self.log(), "")
+        self.assertFalse((self.tmp / "found").exists())
 
     def test_baseline_with_a_command_whose_stop_isnt_proven_clean_saves_nothing(self):
         self.built()

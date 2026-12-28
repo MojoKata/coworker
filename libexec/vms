@@ -453,6 +453,8 @@ baseline_locked() { # baseline_locked [COMMAND [ARG...]]
     # only if COMMAND exited 0 and the stop is proven clean.
     export VM_HOME VM_OS VM_CONTAINER VM_SSH_HOST VM_SSH_PORT VM_SSH_USER VM_SSH_KEY VM_KNOWN_HOSTS
     STARTED=0; KEEP=0; KEEPSTATE=0; P=coworker
+    wait=${COWORKER_VM_COMMAND_WAIT:-3600}
+    case $wait in ''|*[!0-9]*|0) echo "vms: COWORKER_VM_COMMAND_WAIT is the seconds COMMAND may take, a whole number above 0 (it is '$wait')" >&2; return 2 ;; esac
     [ -n "$VM_CONTAINER" ] || { echo "vms: $VM has no container for vms to start and stop (VM_CONTAINER in its vm.env): vms baseline $VM -- COMMAND needs one" >&2; return 1; }
     [ -n "${BASELINE:-}" ] || { echo "vms: $VM: no recipe says what its baseline holds (BASELINE in $RECIPES/$VM/recipe.env)" >&2; return 1; }
     vm_state || return $?
@@ -477,8 +479,23 @@ baseline_locked() { # baseline_locked [COMMAND [ARG...]]
     # what becomes of COMMAND's work when it isn't saved: it stays on the stopped disk until a start
     # restores the baseline, so the two things that don't restore first are named
     gone="the next vms run restores the baseline as it was, unless it says --keep-state (it then starts on what ${1##*/} left), and a plain vms baseline $VM --yes before a restore would save what ${1##*/} left"
-    rc=0
-    "$@" || rc=$?
+    # COMMAND has a deadline (COWORKER_VM_COMMAND_WAIT, seconds): it runs holding the lock every
+    # project's runs wait for, and an installer that waits for an answer no one gives would hold it
+    # for good. timeout ends COMMAND and what it started (TERM, and KILL 30 s later) and exits 124;
+    # a COMMAND that exits 124 by itself, before the deadline, is only a COMMAND that failed.
+    # timeout gives COMMAND a process group of its own, so a signal to vms (Ctrl-C, a kill) doesn't
+    # reach it: it runs in the background, with vms' input, and the trap ends it before the VM is stopped.
+    rc=0; began=$(date +%s)
+    timeout -k 30 "$wait" "$@" <&0 &
+    tpid=$!
+    trap 'kill "$tpid" 2>/dev/null || :; wait "$tpid" 2>/dev/null || :; stop_started; exit 130' INT TERM HUP   # || : for set -e
+    wait "$tpid" || rc=$?
+    trap 'stop_started; exit 130' INT TERM HUP
+    if [ "$rc" = 124 ] && [ $(( $(date +%s) - began )) -ge "$wait" ]; then
+        stop_started
+        echo "vms: $VM: ${1##*/} hadn't finished after $wait s (COWORKER_VM_COMMAND_WAIT) and was ended: nothing is saved; $gone" >&2
+        return 124
+    fi
     stop_started
     if [ "$rc" != 0 ]; then
         if [ "$based" = 1 ]; then

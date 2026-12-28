@@ -357,7 +357,11 @@ that the VM's recipe names (`BASELINE` in `recipe.env`; for `win10`, `data.img`,
   VM and waits for SSH, runs `COMMAND` as `vms run` runs one (`COWORKER_VM_LOCKED` and every `vms
   env` setting exported), stops the VM, and saves the result as the baseline. It saves only if
   `COMMAND` exited 0 and the stop is proven clean; otherwise nothing is saved, the exit is
-  `COMMAND`'s (or the save's), and the next run restores the baseline as it was. Until a start
+  `COMMAND`'s (or the save's), and the next run restores the baseline as it was. `COMMAND` has a
+  deadline, since it runs holding the lock that every project's runs wait for:
+  `COWORKER_VM_COMMAND_WAIT` seconds (3600 unless set). A `COMMAND` still running then (an
+  installer waiting for an answer no one gives) is ended with what it started (`timeout`: TERM, and
+  KILL 30 s later), the VM is stopped, nothing is saved, and the exit is **124**. Until a start
   restores it, what `COMMAND` did is still on the stopped disk: a run that says `--keep-state`
   starts on it, and a plain `vms baseline VM --yes` would save it. What would refuse
   the save anyway (a running VM, a restart policy, a recipe without its words, a container of
